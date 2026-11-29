@@ -15,7 +15,7 @@ diff --git a/xbmc/resources/LocalizeStrings.cpp b/xbmc/resources/LocalizeStrings
 index 1111111..2222222 100644
 --- a/xbmc/resources/LocalizeStrings.cpp
 +++ b/xbmc/resources/LocalizeStrings.cpp
-@@ -177,7 +177,100 @@ bool CLocalizeStrings::Load(const std::string& strPathName, const std::string& s
+@@ -177,7 +177,102 @@ bool CLocalizeStrings::Load(const std::string& strPathName, const std::string& s
    strings[20209].strTranslated = "inch/s";
    strings[20210].strTranslated = "yard/s";
    strings[20211].strTranslated = "Furlong/Fortnight";
@@ -108,6 +108,8 @@ index 1111111..2222222 100644
 +        {60511, "视频开始播放或切换 HDR/杜比视界模式时，在角落短暂提示当前输出模式、分辨率与刷新率。"},
 +        {60512, "直播流允许源码直通"},
 +        {60513, "对电视直播与实时流启用音频源码直通，而非强制解码重采样（下一次打开流时生效）。"},
++        {60514, "当前电视 HDMI 接口处于 HDMI 1.4 兼容模式，请在电视设置中开启「HDMI 增强/深彩」以支持 4K HDR/杜比视界。"},
++        {60515, "当前无可用音频输出设备，视频将静音继续播放，待功放/音频设备就绪后自动恢复声音。"},
 +    };
 +    for (const auto& [id, text] : kRk3588ZhCn)
 +      strings[id].strTranslated = text;
