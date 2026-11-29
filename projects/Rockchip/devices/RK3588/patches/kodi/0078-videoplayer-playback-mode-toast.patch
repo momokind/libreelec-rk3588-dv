@@ -1,21 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: momokind <momokind2002@gmail.com>
-Date: Sun, 29 Nov 2026 18:47:00 +0800
-Subject: [PATCH] VideoPlayer: show brief playback mode toast notification after display lock
+Date: Sun, 29 Nov 2026 19:01:00 +0800
+Subject: [PATCH] VideoPlayer: show rich playback mode toast notification after display lock
 
 Adds Settings > System > Display > "Show playback mode when video starts"
 (videoscreen.showplaybackmode, enabled by default). Schedules a 4.5s silent
 toast notification 2.5s after playback starts or changes HDR/Dolby Vision
 output mode, delivered from RenderUpdate() once video frames are rendering
-and the TV has finished its HDMI/DV/HDR handshake blanking, reading the
-final settled resolution and refresh rate at display time.
+and the TV has finished its HDMI/DV/HDR handshake blanking.
+
+Displays:
+- Title: output mode including Dolby Vision Profile (with FEL/MEL detection),
+  HDR10+/HDR->DV conversion source, DV Tone-Map bit depth, or HDR10/HLG/SDR.
+- Details: final settled resolution, refresh rate, and active audio codec /
+  channels / passthrough status (e.g. "3840x2160 @ 23.976 Hz · TrueHD 7.1 (直通)").
 ---
- addons/resource.language.en_gb/resources/strings.po                  | 12 +++++
+ addons/resource.language.en_gb/resources/strings.po                  | 12 +++
  system/settings/settings.xml                                         |  5 ++
- xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp | 77 +++++++++++++++++++++++
- xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h   |  5 ++
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp | 124 +++++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h   |  5 +
  xbmc/settings/Settings.h                                             |  1 +
- 5 files changed, 100 insertions(+)
+ 5 files changed, 147 insertions(+)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
 index 1111111..2222222 100644
@@ -75,7 +80,7 @@ index 1111111..2222222 100644
    m_renderOrientation = orientation;
  
    m_iFlags = GetFlagsChromaPosition(picture.chroma_position) |
-@@ -156,6 +159,43 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
+@@ -156,6 +159,90 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
    return true;
  }
  
@@ -94,8 +99,26 @@ index 1111111..2222222 100644
 +  if (m_pendingPlaybackMode.empty() || std::chrono::steady_clock::now() < m_pendingToastAt)
 +    return;
 +
-+  const std::string modeLabel = std::move(m_pendingPlaybackMode);
++  std::string modeLabel = std::move(m_pendingPlaybackMode);
 +  m_pendingPlaybackMode.clear();
++
++#if defined(HAVE_PIDV)
++  if (m_dolbyVision && modeLabel == "Dolby Vision · Profile 7")
++  {
++    DRMPRIME::PlayerInfo pi;
++    m_dolbyVision->Describe(pi, m_fps);
++    bool hasFel = false;
++    for (const auto& [k, v] : pi)
++    {
++      if (v.find("FEL") != std::string::npos)
++      {
++        hasFel = true;
++        break;
++      }
++    }
++    modeLabel = hasFel ? "Dolby Vision · Profile 7 FEL" : "Dolby Vision · Profile 7 MEL";
++  }
++#endif
 +
 +  const auto* winSystem = CServiceBroker::GetWinSystem();
 +  if (!winSystem)
@@ -109,6 +132,35 @@ index 1111111..2222222 100644
 +  else
 +    details = StringUtils::Format("{}x{}", m_sourceWidth, m_sourceHeight);
 +
++  auto& cache = CServiceBroker::GetDataCacheCore();
++  const std::string audioDec = cache.GetAudioDecoderName();
++  const std::string audioCh = cache.GetAudioChannels();
++  if (!audioDec.empty())
++  {
++    std::string audioLabel;
++    if (audioDec == "pt-truehd")
++      audioLabel = "TrueHD (直通)";
++    else if (audioDec == "pt-dtshd")
++      audioLabel = "DTS-HD (直通)";
++    else if (audioDec == "pt-eac3")
++      audioLabel = "DD+ (直通)";
++    else if (audioDec == "pt-ac3")
++      audioLabel = "AC3 (直通)";
++    else if (audioDec == "pt-dts")
++      audioLabel = "DTS (直通)";
++    else if (StringUtils::StartsWithNoCase(audioDec, "pt-"))
++      audioLabel = StringUtils::ToUpper(audioDec.substr(3)) + " (直通)";
++    else if (StringUtils::StartsWithNoCase(audioDec, "ff-"))
++      audioLabel = StringUtils::ToUpper(audioDec.substr(3)) + " (PCM)";
++    else
++      audioLabel = audioDec;
++
++    if (!audioCh.empty())
++      details += StringUtils::Format(" · {} {}", audioLabel, audioCh);
++    else
++      details += StringUtils::Format(" · {}", audioLabel);
++  }
++
 +  const std::string key = modeLabel + "|" + details;
 +  if (key == m_lastPlaybackModeToast)
 +    return;
@@ -119,7 +171,7 @@ index 1111111..2222222 100644
  void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
  {
    // Signal source colorimetry and HDR metadata on the scanout via the DRM
-@@ -174,6 +212,18 @@ void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
+@@ -174,6 +254,18 @@ void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
      if (passthroughHDR && !hdrFboActive)
        CLog::Log(LOGWARNING, "CRendererDRMPRIME::Configure: HDR passthrough active but "
                              "GUI compositing not supported by windowing system");
@@ -138,7 +190,7 @@ index 1111111..2222222 100644
    }
  }
  
-@@ -445,6 +495,28 @@ bool CRendererDRMPRIME::SetDolbyVisionOutput(const VideoPicture& picture)
+@@ -445,6 +537,32 @@ bool CRendererDRMPRIME::SetDolbyVisionOutput(const VideoPicture& picture)
      CLog::Log(LOGINFO, "CRendererDRMPRIME: Dolby Vision output: {} {}",
                options.outputMode == PI_OUT_HDR10 ? "HDR10" : "SDR",
                options.outputBits == 10 ? "10-bit" : "8-bit");
@@ -148,7 +200,11 @@ index 1111111..2222222 100644
 +  {
 +    const int profile = picture.doviProfile > 0 ? picture.doviProfile
 +                        : (picture.doviRpu ? picture.doviRpu->profile : 0);
-+    if (profile == 7)
++    if (picture.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS)
++      modeLabel = "HDR10+ → Dolby Vision P8.1";
++    else if (picture.hdrType == StreamHdrType::HDR_TYPE_HDR10)
++      modeLabel = "HDR → Dolby Vision P8.1";
++    else if (profile == 7)
 +      modeLabel = "Dolby Vision · Profile 7";
 +    else if (profile == 8)
 +      modeLabel = "Dolby Vision · Profile 8.1";
@@ -167,7 +223,7 @@ index 1111111..2222222 100644
  
    m_dolbyVisionMismatches = 0;
    winSystem->SetGuiCompositing(false);
-@@ -807,7 +880,10 @@ void CRendererDRMPRIME::RenderUpdate(
+@@ -807,7 +926,10 @@ void CRendererDRMPRIME::RenderUpdate(
  {
    if (auto* shown = dynamic_cast<CVideoBufferDRMPRIME*>(m_buffers[index].videoBuffer);
        shown && shown->IsValid())
