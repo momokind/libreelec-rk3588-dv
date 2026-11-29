@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: momokind <momokind2002@gmail.com>
+Date: Sun, 29 Nov 2026 18:06:00 +0800
+Subject: [PATCH] VideoPlayer: show brief playback mode toast notification on start
+
+Adds Settings > System > Display > "Show playback mode when video starts"
+(videoscreen.showplaybackmode, enabled by default). Displays a 3.5s silent
+toast notification when a video starts or changes HDR/Dolby Vision output
+mode (e.g. "Dolby Vision (Profile 7 FEL)" / "3840x2160 @ 23.976 Hz").
+---
+ addons/resource.language.en_gb/resources/strings.po             | 12 +++++
+ system/settings/settings.xml                                    |  5 ++
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp | 61 +++++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h   |  2 +
+ xbmc/settings/Settings.h                                        |  1 +
+ 5 files changed, 81 insertions(+)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 1111111..2222222 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25602,4 +25602,16 @@ msgctxt "#60509"
+ msgid "Brightness of bitmap subtitles (PGS, VobSub, DVB) in linear light, as a percentage of authored brightness. Useful for dimming bright white subtitles in HDR and Dolby Vision."
+ msgstr ""
+ 
++#. Label of setting "videoscreen.showplaybackmode"
++#: system/settings/settings.xml
++msgctxt "#60510"
++msgid "Show playback mode when video starts"
++msgstr ""
++
++#. Help text for setting "videoscreen.showplaybackmode"
++#: system/settings/settings.xml
++msgctxt "#60511"
++msgid "Display a brief notification showing the active HDR or Dolby Vision output mode, resolution, and refresh rate when video playback starts."
++msgstr ""
++
+ # 40000 to 40800 are reserved for Video Versions feature
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 1111111..2222222 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3622,6 +3622,11 @@
+         <default>40</default>
+         <control type="slider" format="percentage" range="0,100" />
+       </setting>
++      <setting id="videoscreen.showplaybackmode" type="boolean" label="60510" help="60511">
++        <level>1</level>
++        <default>true</default>
++        <control type="toggle" />
++      </setting>
+       </group>
+       <group id="3" label="14126">
+         <setting id="videoscreen.whitelist" type="list[string]" parent="videoscreen.screen" label="14126" help="36443">
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index 1111111..2222222 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -18,6 +18,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
++#include "dialogs/GUIDialogKaiToast.h"
+ #include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -134,6 +135,7 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
+   m_fps = fps;
+   m_sourceWidth = picture.iWidth;
+   m_sourceHeight = picture.iHeight;
++  m_lastPlaybackModeToast.clear();
+   m_renderOrientation = orientation;
+ 
+   m_iFlags = GetFlagsChromaPosition(picture.chroma_position) |
+@@ -156,6 +158,31 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
+   return true;
+ }
+ 
++void CRendererDRMPRIME::NotifyPlaybackMode(const std::string& modeLabel)
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!settings || !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_SHOWPLAYBACKMODE))
++    return;
++
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  if (!winSystem)
++    return;
++
++  const RESOLUTION_INFO& res = winSystem->GetGfxContext().GetResInfo();
++  std::string details;
++  if (res.iScreenWidth > 0 && res.iScreenHeight > 0 && res.fRefreshRate > 0.0f)
++    details = StringUtils::Format("{}x{} @ {:.3f} Hz", res.iScreenWidth, res.iScreenHeight,
++                                  res.fRefreshRate);
++  else
++    details = StringUtils::Format("{}x{}", m_sourceWidth, m_sourceHeight);
++
++  const std::string key = modeLabel + "|" + details;
++  if (key == m_lastPlaybackModeToast)
++    return;
++  m_lastPlaybackModeToast = key;
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, modeLabel, details, 3500, false);
++}
++
+ void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
+ {
+   // Signal source colorimetry and HDR metadata on the scanout via the DRM
+@@ -174,6 +201,18 @@ void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
+     if (passthroughHDR && !hdrFboActive)
+       CLog::Log(LOGWARNING, "CRendererDRMPRIME::Configure: HDR passthrough active but "
+                             "GUI compositing not supported by windowing system");
++
++    std::string modeLabel = "SDR";
++    if (passthroughHDR)
++    {
++      if (picture.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS)
++        modeLabel = "HDR10+";
++      else if (picture.color_transfer == AVCOL_TRC_ARIB_STD_B67)
++        modeLabel = "HLG";
++      else
++        modeLabel = "HDR10";
++    }
++    NotifyPlaybackMode(modeLabel);
+   }
+ }
+ 
+@@ -445,6 +484,28 @@ bool CRendererDRMPRIME::SetDolbyVisionOutput(const VideoPicture& picture)
+     CLog::Log(LOGINFO, "CRendererDRMPRIME: Dolby Vision output: {} {}",
+               options.outputMode == PI_OUT_HDR10 ? "HDR10" : "SDR",
+               options.outputBits == 10 ? "10-bit" : "8-bit");
++
++  std::string modeLabel;
++  if (options.outputMode == PI_OUT_DV_STANDARD)
++  {
++    const int profile = picture.doviProfile > 0 ? picture.doviProfile
++                        : (picture.doviRpu ? picture.doviRpu->profile : 0);
++    if (profile == 7)
++      modeLabel = "Dolby Vision · Profile 7";
++    else if (profile == 8)
++      modeLabel = "Dolby Vision · Profile 8.1";
++    else if (profile == 5)
++      modeLabel = "Dolby Vision · Profile 5";
++    else if (profile == 10)
++      modeLabel = "Dolby Vision · Profile 10";
++    else
++      modeLabel = "Dolby Vision";
++  }
++  else if (options.outputMode == PI_OUT_HDR10)
++    modeLabel = StringUtils::Format("HDR10 ({}-bit DV Tone-Map)", options.outputBits);
++  else
++    modeLabel = StringUtils::Format("SDR ({}-bit DV Tone-Map)", options.outputBits);
++  NotifyPlaybackMode(modeLabel);
+ 
+   m_dolbyVisionMismatches = 0;
+   winSystem->SetGuiCompositing(false);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+index 1111111..2222222 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+@@ -115,6 +115,7 @@ private:
+   //! \brief Describes the picture shown, its rendering and the output, while Player
+   //!        information is shown
+   void UpdatePlayerInfo(CVideoBufferDRMPRIME* buffer);
++  void NotifyPlaybackMode(const std::string& modeLabel);
+ 
+   bool m_bConfigured = false;
+   int m_iLastRenderBuffer = -1;
+@@ -123,6 +124,7 @@ private:
+   std::shared_ptr<CVideoLayerBridgeDRMPRIME> m_videoLayerBridge;
+ 
+   bool m_hdrOutput = false;
++  std::string m_lastPlaybackModeToast;
+   std::chrono::steady_clock::time_point m_playerInfoTime;
+ 
+   bool m_dolbyVisionCapable = false;
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 1111111..2222222 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -426,6 +426,7 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_LIMITEDRANGE = "videoscreen.limitedrange";
+   static constexpr auto SETTING_VIDEOSCREEN_FRAMEPACKING = "videoscreen.framepacking";
+   static constexpr auto SETTING_VIDEOSCREEN_10BITSURFACES = "videoscreen.10bitsurfaces";
++  static constexpr auto SETTING_VIDEOSCREEN_SHOWPLAYBACKMODE = "videoscreen.showplaybackmode";
+   static constexpr auto SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE =
+       "videoscreen.usesystemsdrpeakluminance";
+   static constexpr auto SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE = "videoscreen.guipeakluminance";

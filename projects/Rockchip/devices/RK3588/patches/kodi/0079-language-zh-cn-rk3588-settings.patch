@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: momokind <momokind2002@gmail.com>
+Date: Sun, 29 Nov 2026 18:07:00 +0800
+Subject: [PATCH] LocalizeStrings: built-in Simplified Chinese translations for RK3588 settings
+
+Provides built-in zh_cn translations for all RK3588 custom settings
+(Dolby Vision, HDR Vivid/HDR10+/HDR10 to DV, dynamic subtitle offset,
+Chinese PGS OCR, bitmap subtitle brightness, and playback mode toast)
+when resource.language.zh_cn is active.
+---
+ xbmc/resources/LocalizeStrings.cpp | 87 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 87 insertions(+)
+
+diff --git a/xbmc/resources/LocalizeStrings.cpp b/xbmc/resources/LocalizeStrings.cpp
+index 1111111..2222222 100644
+--- a/xbmc/resources/LocalizeStrings.cpp
++++ b/xbmc/resources/LocalizeStrings.cpp
+@@ -177,7 +177,98 @@ bool CLocalizeStrings::Load(const std::string& strPathName, const std::string& s
+   strings[20209].strTranslated = "inch/s";
+   strings[20210].strTranslated = "yard/s";
+   strings[20211].strTranslated = "Furlong/Fortnight";
+ 
++  if (strLanguage == "resource.language.zh_cn")
++  {
++    static constexpr std::pair<uint32_t, const char*> kRk3588ZhCn[] = {
++        {36643, "杜比视界"},
++        {36644, "杜比视界输出"},
++        {36645, "增强层 (EL)"},
++        {36646, "增强层上采样算法"},
++        {36647, "Annex B"},
++        {36648, "色度重塑 (MMR)"},
++        {36649, "精确 (Exact)"},
++        {36650, "分段 (Split)"},
++        {36651, "精确 64-bit"},
++        {36652, "浮点 (Float)"},
++        {36653, "空间滤波"},
++        {36654, "CB1 参考滤波"},
++        {36655, "相位滤波 (Phase)"},
++        {36656, "HDMI 信息帧"},
++        {36657, "HDMI VSIF"},
++        {36658, "Dolby VSIF"},
++        {36659, "在 Profile 7 元数据需要时渲染完整增强层 (FEL)，关闭则仅输出基础层。所有视频以此为默认值，播放时可在视频设置中单独调整。"},
++        {36660, "告知显示设备杜比视界信号的 HDMI 信息帧格式。自动模式将根据显示设备 EDID 选择；若电视未触发杜比视界可尝试切换。"},
++        {36661, "将增强层上采样至基础层分辨率的滤波算法。默认双线性 (Bilinear) 性能最佳，其它算法更锐利但 GPU 负载更高。"},
++        {36662, "色度重塑 (MMR) 运算精度。Float 速度最快且适合 4K 实时渲染，与精确模式差异不超过 2 个码值。"},
++        {36663, "重构阶段的空间滤波器。CB1 符合杜比参考标准；Phase 增加色度相位滤波但计算开销更高。"},
++        {36664, "补充 CM v4.0 元数据"},
++        {36665, "仅无 L2 微调时"},
++        {36667, "自动 2"},
++        {36668, "CM v4.0 自动触发阈值"},
++        {36669, "电视峰值亮度"},
++        {36670, "1000 尼特"},
++        {36671, "2000 尼特"},
++        {36672, "4000 尼特"},
++        {36673, "10000 尼特"},
++        {36674, "CM v4.0 自动 2 余量"},
++        {36675, "移除 L2 微调"},
++        {36676, "电视峰值亮度 (尼特)"},
++        {36677, "为仅有 CM v2.9 元数据的片源补充中性 CM v4.0 元数据，以触发电视的 CM v4.0 处理管线。"},
++        {36678, "自动模式对无 L2 微调或母版亮度不超过该阈值的片源补充 CM v4.0 元数据。"},
++        {36679, "自动 2 模式在场景峰值不超过电视峰值亮度加此余量时补充 CM v4.0 元数据。"},
++        {36680, "发送给显示设备时移除 L2 微调元数据，保留 L8 微调。"},
++        {36681, "显示设备的峰值亮度（1–10000 尼特），用于 CM v4.0 自动规则判断；设为 0 表示未知。"},
++        {36682, "杜比视界输出模式"},
++        {36683, "杜比视界 (TV-led 标准)"},
++        {36684, "HDR10 (10-bit PQ)"},
++        {36685, "10-bit SDR (BT.709)"},
++        {36686, "10-bit 广色域 SDR (BT.2020)"},
++        {36687, "目标峰值亮度 (尼特)"},
++        {36688, "SDR 传递函数 (Gamma)"},
++        {36689, "Gamma 2.2"},
++        {36690, "Gamma 2.4 (BT.1886)"},
++        {36691, "选择杜比视界片源的输出方式。自动模式在 DV 电视输出原生 TV-led 杜比视界，HDR10 电视输出 HDR10，SDR 电视逐帧 L1 动态色调映射为 10-bit SDR。"},
++        {36692, "HDR10/SDR BT.2390 动态色调映射的目标显示峰值亮度（尼特）。0（自动）对 HDR10 直通 PQ，对 SDR 目标 203 尼特。"},
++        {36693, "将杜比视界色调映射至 10-bit SDR 或广色域 SDR 时使用的电光传递函数（Gamma 曲线）。"},
++        {44400, "简体中文"},
++        {44401, "繁体中文"},
++        {44402, "简英双语"},
++        {44403, "繁英双语"},
++        {44404, "中英双语"},
++        {44405, "识别中文 PGS 字幕"},
++        {44406, "使用本地 OCR 自动识别中文 PGS 图形字幕的简/繁/双语/特效类型。"},
++        {44407, "简繁混合"},
++        {44408, "中文"},
++        {44412, "特效/注释"},
++        {44413, "强制"},
++        {44414, "自动切换首选中文 PGS 字幕"},
++        {44415, "OCR 识别完成后自动切换至首选类型的中文 PGS 字幕轨。"},
++        {44416, "首选中文 PGS 字幕类型"},
++        {44417, "自动切换时优先选择的中文 PGS 字幕字形与排版类型。"},
++        {44418, "HDR Vivid 转杜比视界"},
++        {44419, "逐帧将 HDR Vivid 动态亮度元数据转换为杜比视界 Profile 8.1 输出（下次播放生效）。"},
++        {44420, "HDR10+ 转杜比视界"},
++        {44421, "逐帧将 HDR10+ (ST 2094-40) 动态元数据转换为杜比视界 Profile 8.1 输出（下次播放生效）。"},
++        {44422, "HDR10 转杜比视界"},
++        {44423, "利用静态母版与 MaxCLL/MaxFALL 元数据将静态 HDR10 转换为杜比视界 Profile 8.1，同时支持经由 pi-dv-engine 动态映射至 SDR（下次播放生效）。"},
++        {60500, "启用字幕局部移动"},
++        {60501, "开启后仅移动屏幕下半部分的对白字幕，不影响顶部注释/特效字幕；关闭后全屏所有字幕一起移动。"},
++        {60502, "局部移动起始位置（距顶部）"},
++        {60503, "定义从屏幕顶部往下超过该百分比高度的字幕才参与局部垂直移动。"},
++        {60504, "记住字幕偏移位置"},
++        {60505, "开启后自动保存播放期间调整的动态字幕偏移量，下次播放时自动恢复。"},
++        {60506, "字幕偏移量（已记住）"},
++        {60507, "相对默认位置的垂直偏移百分比（负值向上移动，正值向下移动）。"},
++        {60508, "位图字幕亮度"},
++        {60509, "在线性光空间按百分比调节 PGS、VobSub、DVB 位图字幕的亮度，适合在 HDR 与杜比视界下压暗刺眼的纯白字幕。"},
++        {60510, "起播时显示输出模式提示"},
++        {60511, "视频开始播放或切换 HDR/杜比视界模式时，在角落短暂提示当前输出模式、分辨率与刷新率。"},
++    };
++    for (const auto& [id, text] : kRk3588ZhCn)
++      strings[id].strTranslated = text;
++  }
++
+   std::unique_lock<CSharedSection> lock(m_stringsMutex);
+   Clear();
+   m_strings = std::move(strings);
