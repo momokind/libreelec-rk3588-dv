@@ -15,7 +15,7 @@ diff --git a/xbmc/resources/LocalizeStrings.cpp b/xbmc/resources/LocalizeStrings
 index 1111111..2222222 100644
 --- a/xbmc/resources/LocalizeStrings.cpp
 +++ b/xbmc/resources/LocalizeStrings.cpp
-@@ -177,7 +177,98 @@ bool CLocalizeStrings::Load(const std::string& strPathName, const std::string& s
+@@ -177,7 +177,100 @@ bool CLocalizeStrings::Load(const std::string& strPathName, const std::string& s
    strings[20209].strTranslated = "inch/s";
    strings[20210].strTranslated = "yard/s";
    strings[20211].strTranslated = "Furlong/Fortnight";
@@ -106,6 +106,8 @@ index 1111111..2222222 100644
 +        {60509, "在线性光空间按百分比调节 PGS、VobSub、DVB 位图字幕的亮度，适合在 HDR 与杜比视界下压暗刺眼的纯白字幕。"},
 +        {60510, "起播时显示输出模式提示"},
 +        {60511, "视频开始播放或切换 HDR/杜比视界模式时，在角落短暂提示当前输出模式、分辨率与刷新率。"},
++        {60512, "直播流允许源码直通"},
++        {60513, "对电视直播与实时流启用音频源码直通，而非强制解码重采样（下一次打开流时生效）。"},
 +    };
 +    for (const auto& [id, text] : kRk3588ZhCn)
 +      strings[id].strTranslated = text;

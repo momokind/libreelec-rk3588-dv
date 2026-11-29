@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: momokind <momokind2002@gmail.com>
+Date: Sun, 29 Nov 2026 19:52:00 +0800
+Subject: [PATCH] DisplaySettings: show EDID monitor model name next to DRM connector name
+
+Inspired by LibreELEC-Hades kodi-9322: when listing connected outputs in
+Settings > System > Display > Monitor, parse the EDID Monitor Name descriptor
+(tag 0xFC) from /sys/class/drm/card*-<output>/edid and show it as
+"HDMI-A-1 (Model Name)" while preserving the underlying connector value.
+---
+ xbmc/settings/DisplaySettings.cpp | 56 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 1111111..2222222 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -33,6 +33,9 @@
+ #include <algorithm>
+ #include <cstdlib>
++#include <array>
++#include <filesystem>
+ #include <float.h>
++#include <fstream>
+ #include <mutex>
+ #include <string>
+ #include <utility>
+@@ -915,6 +917,53 @@ void CDisplaySettings::SettingOptionsResolutionsFiller(const SettingConstPtr& /*
+   }
+ }
+ 
++namespace
++{
++std::string ReadDrmMonitorName(const std::string& output)
++{
++  if (output.empty() || output == "Default")
++    return {};
++
++  std::error_code ec;
++  const std::filesystem::path drmDir{"/sys/class/drm"};
++  if (!std::filesystem::exists(drmDir, ec))
++    return {};
++
++  const std::string suffix = "-" + output;
++  for (const auto& entry : std::filesystem::directory_iterator(drmDir, ec))
++  {
++    const std::string name = entry.path().filename().string();
++    if (name.size() <= suffix.size() ||
++        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
++      continue;
++
++    std::ifstream edidFile(entry.path() / "edid", std::ios::binary);
++    if (!edidFile)
++      continue;
++
++    std::array<unsigned char, 128> edid{};
++    edidFile.read(reinterpret_cast<char*>(edid.data()), edid.size());
++    if (edidFile.gcount() < 128)
++      continue;
++
++    for (size_t off : {54u, 72u, 90u, 108u})
++    {
++      if (edid[off] == 0x00 && edid[off + 1] == 0x00 && edid[off + 2] == 0x00 &&
++          edid[off + 3] == 0xFC && edid[off + 4] == 0x00)
++      {
++        std::string model;
++        for (size_t i = 5; i < 18 && edid[off + i] != 0x0A && edid[off + i] != 0x00; ++i)
++          if (edid[off + i] >= 0x20 && edid[off + i] <= 0x7E)
++            model.push_back(static_cast<char>(edid[off + i]));
++        StringUtils::Trim(model);
++        return model;
++      }
++    }
++  }
++  return {};
++}
++} // namespace
++
+ void CDisplaySettings::SettingOptionsMonitorsFiller(const SettingConstPtr& setting,
+                                                     std::vector<StringSettingOption>& list,
+                                                     std::string& current)
+@@ -942,7 +991,11 @@ void CDisplaySettings::SettingOptionsMonitorsFiller(const SettingConstPtr& setti
+     {
+       foundMonitor = true;
+     }
+-    list.emplace_back(monitor, monitor);
++    const std::string model = ReadDrmMonitorName(monitor);
++    if (!model.empty())
++      list.emplace_back(StringUtils::Format("{} ({})", monitor, model), monitor);
++    else
++      list.emplace_back(monitor, monitor);
+   }
+ 
+   if (!foundMonitor && !current.empty())
