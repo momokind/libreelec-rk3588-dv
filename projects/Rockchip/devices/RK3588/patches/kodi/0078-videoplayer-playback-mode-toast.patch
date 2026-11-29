@@ -1,19 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: momokind <momokind2002@gmail.com>
-Date: Sun, 29 Nov 2026 18:06:00 +0800
-Subject: [PATCH] VideoPlayer: show brief playback mode toast notification on start
+Date: Sun, 29 Nov 2026 18:47:00 +0800
+Subject: [PATCH] VideoPlayer: show brief playback mode toast notification after display lock
 
 Adds Settings > System > Display > "Show playback mode when video starts"
-(videoscreen.showplaybackmode, enabled by default). Displays a 3.5s silent
-toast notification when a video starts or changes HDR/Dolby Vision output
-mode (e.g. "Dolby Vision (Profile 7 FEL)" / "3840x2160 @ 23.976 Hz").
+(videoscreen.showplaybackmode, enabled by default). Schedules a 4.5s silent
+toast notification 2.5s after playback starts or changes HDR/Dolby Vision
+output mode, delivered from RenderUpdate() once video frames are rendering
+and the TV has finished its HDMI/DV/HDR handshake blanking, reading the
+final settled resolution and refresh rate at display time.
 ---
- addons/resource.language.en_gb/resources/strings.po             | 12 +++++
- system/settings/settings.xml                                    |  5 ++
- xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp | 61 +++++++++++++++++++++++
- xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h   |  2 +
- xbmc/settings/Settings.h                                        |  1 +
- 5 files changed, 81 insertions(+)
+ addons/resource.language.en_gb/resources/strings.po                  | 12 +++++
+ system/settings/settings.xml                                         |  5 ++
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp | 77 +++++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h   |  5 ++
+ xbmc/settings/Settings.h                                             |  1 +
+ 5 files changed, 100 insertions(+)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
 index 1111111..2222222 100644
@@ -64,15 +66,16 @@ index 1111111..2222222 100644
  #include "settings/DisplaySettings.h"
  #include "settings/Settings.h"
  #include "settings/SettingsComponent.h"
-@@ -134,6 +135,7 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
+@@ -134,6 +135,8 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
    m_fps = fps;
    m_sourceWidth = picture.iWidth;
    m_sourceHeight = picture.iHeight;
 +  m_lastPlaybackModeToast.clear();
++  m_pendingPlaybackMode.clear();
    m_renderOrientation = orientation;
  
    m_iFlags = GetFlagsChromaPosition(picture.chroma_position) |
-@@ -156,6 +158,31 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
+@@ -156,6 +159,43 @@ bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsign
    return true;
  }
  
@@ -81,6 +84,18 @@ index 1111111..2222222 100644
 +  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 +  if (!settings || !settings->GetBool(CSettings::SETTING_VIDEOSCREEN_SHOWPLAYBACKMODE))
 +    return;
++
++  m_pendingPlaybackMode = modeLabel;
++  m_pendingToastAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
++}
++
++void CRendererDRMPRIME::MaybeShowPlaybackModeToast()
++{
++  if (m_pendingPlaybackMode.empty() || std::chrono::steady_clock::now() < m_pendingToastAt)
++    return;
++
++  const std::string modeLabel = std::move(m_pendingPlaybackMode);
++  m_pendingPlaybackMode.clear();
 +
 +  const auto* winSystem = CServiceBroker::GetWinSystem();
 +  if (!winSystem)
@@ -98,13 +113,13 @@ index 1111111..2222222 100644
 +  if (key == m_lastPlaybackModeToast)
 +    return;
 +  m_lastPlaybackModeToast = key;
-+  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, modeLabel, details, 3500, false);
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, modeLabel, details, 4500, false);
 +}
 +
  void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
  {
    // Signal source colorimetry and HDR metadata on the scanout via the DRM
-@@ -174,6 +201,18 @@ void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
+@@ -174,6 +212,18 @@ void CRendererDRMPRIME::SetHDROutput(const VideoPicture& picture)
      if (passthroughHDR && !hdrFboActive)
        CLog::Log(LOGWARNING, "CRendererDRMPRIME::Configure: HDR passthrough active but "
                              "GUI compositing not supported by windowing system");
@@ -123,7 +138,7 @@ index 1111111..2222222 100644
    }
  }
  
-@@ -445,6 +484,28 @@ bool CRendererDRMPRIME::SetDolbyVisionOutput(const VideoPicture& picture)
+@@ -445,6 +495,28 @@ bool CRendererDRMPRIME::SetDolbyVisionOutput(const VideoPicture& picture)
      CLog::Log(LOGINFO, "CRendererDRMPRIME: Dolby Vision output: {} {}",
                options.outputMode == PI_OUT_HDR10 ? "HDR10" : "SDR",
                options.outputBits == 10 ? "10-bit" : "8-bit");
@@ -152,23 +167,37 @@ index 1111111..2222222 100644
  
    m_dolbyVisionMismatches = 0;
    winSystem->SetGuiCompositing(false);
+@@ -807,7 +880,10 @@ void CRendererDRMPRIME::RenderUpdate(
+ {
+   if (auto* shown = dynamic_cast<CVideoBufferDRMPRIME*>(m_buffers[index].videoBuffer);
+       shown && shown->IsValid())
++  {
+     UpdatePlayerInfo(shown);
++    MaybeShowPlaybackModeToast();
++  }
+ 
+   if (m_iLastRenderBuffer == index && m_videoLayerBridge)
+   {
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
 index 1111111..2222222 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
-@@ -115,6 +115,7 @@ private:
+@@ -115,6 +115,8 @@ private:
    //! \brief Describes the picture shown, its rendering and the output, while Player
    //!        information is shown
    void UpdatePlayerInfo(CVideoBufferDRMPRIME* buffer);
 +  void NotifyPlaybackMode(const std::string& modeLabel);
++  void MaybeShowPlaybackModeToast();
  
    bool m_bConfigured = false;
    int m_iLastRenderBuffer = -1;
-@@ -123,6 +124,7 @@ private:
+@@ -123,6 +125,9 @@ private:
    std::shared_ptr<CVideoLayerBridgeDRMPRIME> m_videoLayerBridge;
  
    bool m_hdrOutput = false;
 +  std::string m_lastPlaybackModeToast;
++  std::string m_pendingPlaybackMode;
++  std::chrono::steady_clock::time_point m_pendingToastAt;
    std::chrono::steady_clock::time_point m_playerInfoTime;
  
    bool m_dolbyVisionCapable = false;
