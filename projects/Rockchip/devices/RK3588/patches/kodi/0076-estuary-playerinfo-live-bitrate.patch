@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: momokind <momokind2002@gmail.com>
+Date: Sun, 29 Nov 2026 17:27:00 +0800
+Subject: [PATCH] Estuary: show live video/audio bitrates in Player Info Buffers section
+
+Inspired by LibreELEC-Hades kodi-9035: expose Kodi 22's native
+Player.Process(videolivebitrate) and Player.Process(audiolivebitrate)
+directly in our 3-column Player Info dialog under the Buffers section.
+---
+ addons/skin.estuary/xml/Includes_PlayerProcessInfo.xml | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/addons/skin.estuary/xml/Includes_PlayerProcessInfo.xml b/addons/skin.estuary/xml/Includes_PlayerProcessInfo.xml
+index 1111111..2222222 100644
+--- a/addons/skin.estuary/xml/Includes_PlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/Includes_PlayerProcessInfo.xml
+@@ -340,6 +340,11 @@
+ 				<param name="value" value="$INFO[Player.Process(audioqueuelevel),, %]$INFO[Player.Process(audioqueuedatalevel), / , %]"/>
+ 				<param name="visible" value="[!Player.HasVideo | Integer.IsGreater(VideoPlayer.AudioStreamCount,0)]"/>
+ 			</include>
++			<include content="PlayerInfoRow">
++				<param name="label" value="Live bitrate"/>
++				<param name="value" value="$INFO[Player.Process(videolivebitrate),V: ]$INFO[Player.Process(audiolivebitrate),  A: ]"/>
++				<param name="visible" value="!String.IsEmpty(Player.Process(videolivebitrate)) | !String.IsEmpty(Player.Process(audiolivebitrate))"/>
++			</include>
+ 		</definition>
+ 	</include>
+ </includes>
