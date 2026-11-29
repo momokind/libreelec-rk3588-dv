@@ -1,0 +1,37 @@
+From 3a3af217d42ac627d162e07e6026e62755e820fa Mon Sep 17 00:00:00 2001
+From: cinemaONE <35371193+cinema-ONE@users.noreply.github.com>
+Date: Fri, 30 Oct 2026 12:12:11 +0100
+Subject: [PATCH] [AudioEngine][CAEStreamParser] Do not sync on a DTS-HD frame
+ with no type
+
+After a lost sync the parser resets its stream type to none, and a
+DTS-HD frame whose extension asset it does not recognise inherited that
+type. A stream without a type has no frame duration, so
+CActiveAEBufferPool::Create() never reached its buffer time and
+allocated until the process was killed. A seek in a DTS-HD MA track
+with passthrough on and no usable sink triggered it.
+
+Such a frame is now skipped while there is no type to inherit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp |  4 ++-
+ .../Utils/test/TestAEStreamParser.cpp         | 25 +++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index 0d53acb..c70b9c6 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -667,8 +667,10 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+           dataType = m_info.m_type;
+         }
+       }
+-      else
++      else if (m_info.m_type != CAEStreamInfo::STREAM_TYPE_NULL)
+         dataType = m_info.m_type;
++      else
++        continue;
+ 
+       m_coreSize = m_fsize;
+       m_fsize += hd_size;

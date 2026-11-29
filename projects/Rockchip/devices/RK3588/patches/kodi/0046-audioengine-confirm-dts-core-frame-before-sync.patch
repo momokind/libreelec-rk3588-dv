@@ -1,0 +1,42 @@
+From 310d7d5d869a637ebeae9f47cfebd4222d229e3e Mon Sep 17 00:00:00 2001
+From: Martin Ellis <malard@gmail.com>
+Date: Fri, 9 Oct 2026 20:04:02 +0100
+Subject: [PATCH] [AudioEngine][CAEStreamParser] Confirm a DTS core frame
+ before taking it as the stream (#29641)
+
+While acquiring sync, CAEStreamParser::SyncDTS() took any plausible
+core header as the stream, whatever followed it. After a flush the
+first bytes can hold a core frame cut from its DTS-HD extension, and a
+DTS-HD MA stream was then reported as plain DTS for one frame. The
+engine reconfigured the output to DTS and back to DTS-HD MA, and the
+receiver had to acquire the format again for nothing - which, with an
+audio format hold, also froze playback until the hold timed out.
+
+While acquiring, a core frame is now accepted only if the next frame
+or its extension starts where it ends; otherwise the scan moves on to a
+frame that does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp |   5 +
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   3 +-
+ .../Utils/test/TestAEStreamParser.cpp         | 116 ++++++++++++++++++
+ 3 files changed, 123 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+index 9e7f72f..0d53acb 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
+@@ -673,6 +673,11 @@ unsigned int CAEStreamParser::SyncDTS(uint8_t* data, unsigned int size)
+       m_coreSize = m_fsize;
+       m_fsize += hd_size;
+     }
++    // While acquiring, a core frame counts only if the next frame starts where it ends. A flush
++    // can leave a core cut from its extension, and taking that for a plain DTS stream switches
++    // the output format and back again.
++    else if (!m_hasSync && hd_sync != header)
++      continue;
+ 
+     unsigned int sampleRate = DTSSampleRates[sfreq];
+     if (!m_hasSync || skip || dataType != m_info.m_type || sampleRate != m_info.m_sampleRate ||
