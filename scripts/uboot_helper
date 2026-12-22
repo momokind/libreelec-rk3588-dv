@@ -496,6 +496,10 @@ devices = \
         'config': 'sige7-rk3588_defconfig',
         'dtb': ''
       },
+      'auroar-5pro': {
+        'config': 'generic-rk3588_defconfig',
+        'dtb': 'rk3588s-auroar-5pro.dtb'
+      },
       'cm3588-nas': {
         'config': 'cm3588-nas-rk3588_defconfig',
         'dtb': 'rk3588-friendlyelec-cm3588-nas.dtb'
