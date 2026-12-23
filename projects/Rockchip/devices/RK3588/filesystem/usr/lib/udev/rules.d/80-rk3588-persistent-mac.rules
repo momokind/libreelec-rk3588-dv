@@ -1,0 +1,4 @@
+# Assign a deterministic, hardware-unique locally-administered MAC address to
+# Ethernet interfaces that fell back to a kernel-generated random MAC
+# (addr_assign_type == 1, e.g., PCIe RTL8125B without external EEPROM).
+ACTION=="add", SUBSYSTEM=="net", ATTR{type}=="1", ATTR{addr_assign_type}=="1", RUN+="/usr/lib/udev/rk3588-set-mac %k"

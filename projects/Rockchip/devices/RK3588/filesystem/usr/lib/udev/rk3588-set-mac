@@ -1,0 +1,19 @@
+#!/bin/sh
+# Derive a deterministic locally-administered MAC from the RK3588 SoC serial
+# number (hardware eFuse/OTP) + interface name, with fallback to /etc/machine-id.
+IFACE="$1"
+[ -n "$IFACE" ] || exit 0
+
+SEED=""
+if [ -r /proc/device-tree/serial-number ]; then
+  SEED="$(tr -d '\0\r\n ' < /proc/device-tree/serial-number)"
+fi
+if [ -z "$SEED" ] && [ -r /etc/machine-id ]; then
+  SEED="$(tr -d '\0\r\n ' < /etc/machine-id)"
+fi
+[ -n "$SEED" ] || exit 0
+
+HASH="$(printf '%s:%s' "$SEED" "$IFACE" | sha256sum | cut -c1-10)"
+MAC="02:$(echo "$HASH" | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5/')"
+
+/usr/sbin/ip link set dev "$IFACE" address "$MAC" 2>/dev/null || true
