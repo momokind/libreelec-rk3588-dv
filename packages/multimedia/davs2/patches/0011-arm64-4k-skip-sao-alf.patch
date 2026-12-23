@@ -1,0 +1,40 @@
+--- a/source/common/decoder.cc
++++ b/source/common/decoder.cc
+@@ -477,6 +477,10 @@
+     if (h->decoding_error != 0) {
+         
+     } else {
++#if defined(__aarch64__)
++        if (h->i_width < 3840)
++#endif
++        {
+         /* SAO current lcu-row */
+         if (h->b_sao) {
+             sao_lcurow(h, h->p_frame_sao, h->fdec, i_lcu_y);
+@@ -486,6 +490,7 @@
+         if (alf_enable) {
+             alf_lcurow(h, h->p_alf->img_param, h->p_frame_alf, h->fdec, i_lcu_y);
+         }
++        }
+     }
+ 
+     /* save motion vectors for reference frame */
+@@ -656,6 +661,10 @@
+         }
+ 
+ 
++#if defined(__aarch64__)
++        if (h->i_width < 3840)
++#endif
++        {
+         /* SAO above lcu-row */
+         if (h->b_sao && i_lcu_y) {
+             sao_lcurow(h, h->p_frame_sao, h->fdec, i_lcu_y - 1);  // above row
+@@ -672,6 +681,7 @@
+                 alf_lcurow(h, h->p_alf->img_param, h->p_frame_alf, h->fdec, i_lcu_y);  // last row
+             }
+         }
++        }
+ 
+         if (i_lcu_y > 0) {
+             /* frame padding : line by line */
