@@ -1,0 +1,125 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] avcodec/libuavs3d: NEON 2x2 box downscale for >4K 10-bit AVS3 output on AArch64
+
+8K 50fps 10-bit AVS3 frames are ~99.5 MB each (~5 GB/s write + ~5 GB/s GLES texture
+upload on the main thread). Downscaling >4K 10-bit frames 2x2 to 4K in the output
+callback cuts output memory bandwidth, RAM usage, and GLES upload cost by 4x while
+preserving 10-bit HLG/HDR precision.
+
+--- a/libavcodec/libuavs3d.c
++++ b/libavcodec/libuavs3d.c
+@@ -31,6 +31,9 @@
+ #include "avs3.h"
+ #include "codec_internal.h"
+ #include "decode.h"
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include "uavs3d.h"
+ 
+ typedef struct uavs3d_context {
+@@ -66,6 +69,68 @@
+     return 0;
+ }
+ 
++#if defined(__aarch64__)
++static void uavs3d_downscale2x2_10bit_neon(AVFrame *frm, const uavs3d_io_frm_t *src)
++{
++    const int dst_w = frm->width;
++    const int dst_h = frm->height;
++    const uint16_t *src_y = (const uint16_t *)src->buffer[0];
++    const int src_y_stride = src->stride[0] >> 1;
++    uint16_t *dst_y = (uint16_t *)frm->data[0];
++    const int dst_y_stride = frm->linesize[0] >> 1;
++
++    for (int y = 0; y < dst_h; y++) {
++        const uint16_t *r0 = src_y + (2 * y) * src_y_stride;
++        const uint16_t *r1 = r0 + src_y_stride;
++        uint16_t *d = dst_y + y * dst_y_stride;
++        int x = 0;
++        for (; x + 8 <= dst_w; x += 8) {
++            uint16x8x2_t p0 = vld2q_u16(r0 + (x << 1));
++            uint16x8x2_t p1 = vld2q_u16(r1 + (x << 1));
++            uint16x8_t a0 = vrhaddq_u16(p0.val[0], p0.val[1]);
++            uint16x8_t a1 = vrhaddq_u16(p1.val[0], p1.val[1]);
++            vst1q_u16(d + x, vrhaddq_u16(a0, a1));
++        }
++        for (; x < dst_w; x++) {
++            int sx = x << 1;
++            d[x] = (uint16_t)((r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2) >> 2);
++        }
++    }
++
++    const int dst_cw = dst_w >> 1;
++    const int dst_ch = dst_h >> 1;
++    const uint16_t *src_uv = (const uint16_t *)src->buffer[1];
++    const int src_uv_stride = src->stride[1] >> 1;
++    uint16_t *dst_u = (uint16_t *)frm->data[1];
++    uint16_t *dst_v = (uint16_t *)frm->data[2];
++    const int dst_u_stride = frm->linesize[1] >> 1;
++    const int dst_v_stride = frm->linesize[2] >> 1;
++
++    for (int y = 0; y < dst_ch; y++) {
++        const uint16_t *r0 = src_uv + (2 * y) * src_uv_stride;
++        const uint16_t *r1 = r0 + src_uv_stride;
++        uint16_t *du = dst_u + y * dst_u_stride;
++        uint16_t *dv = dst_v + y * dst_v_stride;
++        int x = 0;
++        for (; x + 8 <= dst_cw; x += 8) {
++            uint16x8x4_t p0 = vld4q_u16(r0 + (x << 2));
++            uint16x8x4_t p1 = vld4q_u16(r1 + (x << 2));
++            uint16x8_t u0 = vrhaddq_u16(p0.val[0], p0.val[2]);
++            uint16x8_t u1 = vrhaddq_u16(p1.val[0], p1.val[2]);
++            uint16x8_t v0 = vrhaddq_u16(p0.val[1], p0.val[3]);
++            uint16x8_t v1 = vrhaddq_u16(p1.val[1], p1.val[3]);
++            vst1q_u16(du + x, vrhaddq_u16(u0, u1));
++            vst1q_u16(dv + x, vrhaddq_u16(v0, v1));
++        }
++        for (; x < dst_cw; x++) {
++            int sx = x << 2;
++            du[x] = (uint16_t)((r0[sx] + r0[sx + 2] + r1[sx] + r1[sx + 2] + 2) >> 2);
++            dv[x] = (uint16_t)((r0[sx + 1] + r0[sx + 3] + r1[sx + 1] + r1[sx + 3] + 2) >> 2);
++        }
++    }
++}
++#endif
++
+ static void uavs3d_output_callback(uavs3d_io_frm_t *dec_frame) {
+     uavs3d_io_frm_t frm_out;
+     AVFrame *frm = (AVFrame *)dec_frame->priv;
+@@ -90,6 +156,15 @@
+             frm->flags &= ~AV_FRAME_FLAG_KEY;
+     }
+ 
++#if defined(__aarch64__)
++    if (dec_frame->bit_depth == 10 &&
++        dec_frame->width[0] == frm->width * 2 &&
++        dec_frame->height[0] == frm->height * 2) {
++        uavs3d_downscale2x2_10bit_neon(frm, dec_frame);
++        return;
++    }
++#endif
++
+     for (i = 0; i < 3; i++) {
+         frm_out.width [i] = dec_frame->width[i];
+         frm_out.height[i] = dec_frame->height[i];
+@@ -118,7 +193,18 @@
+     }
+     avctx->has_b_frames = seqh->output_reorder_delay;
+     avctx->pix_fmt = seqh->bit_depth_internal == 8 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUV420P10;
+-    ret = ff_set_dimensions(avctx, seqh->horizontal_size, seqh->vertical_size);
++    {
++        int out_w = seqh->horizontal_size;
++        int out_h = seqh->vertical_size;
++#if defined(__aarch64__)
++        if (seqh->bit_depth_internal == 10 && out_w > 4096 && out_h > 2160 &&
++            (out_w & 3) == 0 && (out_h & 3) == 0) {
++            out_w >>= 1;
++            out_h >>= 1;
++        }
++#endif
++        ret = ff_set_dimensions(avctx, out_w, out_h);
++    }
+     if (ret < 0)
+         return ret;
+     h->got_seqhdr = 1;

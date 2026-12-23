@@ -1,0 +1,56 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] decore/com_util: use ARM64 NEON single-pass vld2q_u16 in conv_fmt_16bit_c
+
+Avoid scanning the interleaved 16-bit UV plane twice with scalar loads on AArch64.
+
+--- a/source/decore/com_util.c
++++ b/source/decore/com_util.c
+@@ -32,6 +32,9 @@
+ 
+ #include "com_type.h"
+ #include "com_util.h"
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ uavs3d_funs_handle_t uavs3d_funs_handle;
+ 
+@@ -649,6 +652,30 @@
+     width >>= uv_shift;
+     height >>= uv_shift;
+ 
++#if defined(__aarch64__)
++    {
++        const uint16_t *psrc_uv = (const uint16_t *)src_uv;
++        uint16_t *pdst_u = (uint16_t *)dst[1];
++        uint16_t *pdst_v = (uint16_t *)dst[2];
++        int stride_uv = src_stridec >> 1;
++        int stride_u = dst_stride[1] >> 1;
++        int stride_v = dst_stride[2] >> 1;
++        for (i = 0; i < height; i++) {
++            for (j = 0; j + 8 <= width; j += 8) {
++                uint16x8x2_t uv = vld2q_u16(psrc_uv + (j << 1));
++                vst1q_u16(pdst_u + j, uv.val[0]);
++                vst1q_u16(pdst_v + j, uv.val[1]);
++            }
++            for (; j < width; j++) {
++                pdst_u[j] = psrc_uv[j << 1];
++                pdst_v[j] = psrc_uv[(j << 1) + 1];
++            }
++            psrc_uv += stride_uv;
++            pdst_u += stride_u;
++            pdst_v += stride_v;
++        }
++    }
++#else
+     psrc = (short*)src_uv;
+     pdst = (short*)dst[1];
+     i_src = src_stridec >> 1;
+@@ -671,6 +698,7 @@
+         psrc += i_src;
+         pdst += i_dst;
+     }
++#endif
+ }
+ 
+ static void conv_fmt_16to8bit_c(unsigned char* src_y, unsigned char* src_uv, unsigned char* dst[3], int width, int height, int src_stride, int src_stridec, int dst_stride[3], int uv_shift) {
