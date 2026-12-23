@@ -1,0 +1,60 @@
+From fc3fa99574e23cbd3ea081a3af6e7bdf37381499 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Wed, 9 Dec 2026 09:28:04 +0800
+Subject: [PATCH] videoplayer: enable AVS2/AVS3 multithread decoding, TS probe,
+ and extensions
+
+Force software multithreaded decoding for AVS2/AVS3 with thread_count capped at CPUCount (avoiding 6-thread contention on 4-core CPUs while keeping CPUCount*3/2 for other codecs), bypass TS optimization skip for AVS2/AVS3, and register .avs2/.avs3 video extensions.
+---
+ .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp     | 6 ++++--
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp       | 1 +
+ xbmc/settings/AdvancedSettings.cpp                          | 2 +-
+ 3 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index fa9ad45..a671138 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -394,13 +394,15 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   // setup threading model
+   if (!(hints.codecOptions & CODEC_FORCE_SOFTWARE))
+   {
+-    if (m_decoderState == STATE_NONE)
++    const bool swOnly = (hints.codec == AV_CODEC_ID_AVS2 || hints.codec == AV_CODEC_ID_AVS3);
++    if (m_decoderState == STATE_NONE && !swOnly)
+     {
+       m_decoderState = STATE_HW_SINGLE;
+     }
+     else
+     {
+-      int num_threads = CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
++      int num_threads = swOnly ? CServiceBroker::GetCPUInfo()->GetCPUCount()
++                               : CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
+       num_threads = std::max(1, std::min(num_threads, 16));
+       m_pCodecContext->thread_count = num_threads;
+       m_decoderState = STATE_SW_MULTI;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index aca216b..6fd7441 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -719,6 +719,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+       {
+         const AVCodecParameters* codecpar = m_pFormatContext->streams[idx]->codecpar;
+         if (codecpar->codec_id == AV_CODEC_ID_HEVC || codecpar->codec_id == AV_CODEC_ID_VVC ||
++            codecpar->codec_id == AV_CODEC_ID_AVS2 || codecpar->codec_id == AV_CODEC_ID_AVS3 ||
+             codecpar->codec_id == AV_CODEC_ID_DTS || codecpar->codec_id == AV_CODEC_ID_TRUEHD)
+         {
+           skipTsOptimization = true;
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index 9962c58..a544fc5 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -619,7 +619,7 @@ void CAdvancedSettings::Initialize()
+   m_pictureExtensions =
+       ".png|.jpg|.jpeg|.bmp|.gif|.ico|.tif|.tiff|.tga|.pcx|.cbz|.zip|.rss|.webp|.jp2|.apng|.avif|.heif|.heic";
+   m_musicExtensions = ".b4s|.nsv|.m4a|.flac|.aac|.strm|.pls|.rm|.rma|.mpa|.wav|.wma|.ogg|.mp3|.mp2|.m3u|.gdm|.imf|.m15|.sfx|.uni|.ac3|.dts|.cue|.aif|.aiff|.wpl|.xspf|.ape|.mac|.mpc|.mp+|.mpp|.shn|.zip|.wv|.dsp|.xsp|.xwav|.waa|.wvs|.wam|.gcm|.idsp|.mpdsp|.mss|.spt|.rsd|.sap|.cmc|.cmr|.dmc|.mpt|.mpd|.rmt|.tmc|.tm8|.tm2|.oga|.url|.pxml|.tta|.rss|.wtv|.mka|.tak|.opus|.dff|.dsf|.m4b|.dtshd";
+-  m_videoExtensions = ".m4v|.3g2|.3gp|.nsv|.tp|.ts|.ty|.strm|.pls|.rm|.rmvb|.mpd|.m3u|.m3u8|.ifo|.mov|.qt|.divx|.xvid|.bivx|.vob|.nrg|.img|.iso|.udf|.pva|.wmv|.asf|.asx|.ogm|.m2v|.avi|.bin|.dat|.mpg|.mpeg|.mp4|.mkv|.mk3d|.avc|.vp3|.svq3|.nuv|.viv|.dv|.fli|.flv|.001|.wpl|.xspf|.zip|.vdr|.dvr-ms|.xsp|.mts|.m2t|.m2ts|.evo|.ogv|.sdp|.avs|.rec|.url|.pxml|.vc1|.h264|.rcv|.rss|.mpls|.mpl|.webm|.bdmv|.bdm|.wtv|.trp|.f4v";
++  m_videoExtensions = ".m4v|.3g2|.3gp|.nsv|.tp|.ts|.ty|.strm|.pls|.rm|.rmvb|.mpd|.m3u|.m3u8|.ifo|.mov|.qt|.divx|.xvid|.bivx|.vob|.nrg|.img|.iso|.udf|.pva|.wmv|.asf|.asx|.ogm|.m2v|.avi|.bin|.dat|.mpg|.mpeg|.mp4|.mkv|.mk3d|.avc|.vp3|.svq3|.nuv|.viv|.dv|.fli|.flv|.001|.wpl|.xspf|.zip|.vdr|.dvr-ms|.xsp|.mts|.m2t|.m2ts|.evo|.ogv|.sdp|.avs|.avs2|.avs3|.rec|.url|.pxml|.vc1|.h264|.rcv|.rss|.mpls|.mpl|.webm|.bdmv|.bdm|.wtv|.trp|.f4v";
+   m_subtitlesExtensions = ".utf|.utf8|.utf-8|.sub|.srt|.smi|.rt|.txt|.ssa|.text|.ssa|.aqt|.jss|."
+                           "ass|.vtt|.idx|.ifo|.zip|.sup";
+   m_archiveExtensions = ".tgz|.tbz2|.xz|.7z|.bz2|.gz|.tar|.rar|.zip";
