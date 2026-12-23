@@ -1,10 +1,10 @@
 From: momokind <momokind2002@gmail.com>
-Subject: [PATCH] avcodec/libuavs3d: NEON 2x2 box downscale for >4K 10-bit AVS3 output on AArch64
+Subject: [PATCH] avcodec/libuavs3d: fast even-row NEON 8K->4K downscale and 7-thread tuning on AArch64
 
 8K 50fps 10-bit AVS3 frames are ~99.5 MB each (~5 GB/s write + ~5 GB/s GLES texture
-upload on the main thread). Downscaling >4K 10-bit frames 2x2 to 4K in the output
-callback cuts output memory bandwidth, RAM usage, and GLES upload cost by 4x while
-preserving 10-bit HLG/HDR precision.
+upload on the main thread). Downscaling >4K 10-bit frames 2:1 (even-row NEON horizontal
+average) to 4K in the output callback cuts read bandwidth in half, output write/RAM/GLES
+upload by 4x, and reserves 1 core on 8-core ARM64 SoCs for video_thread + GLES rendering.
 
 --- a/libavcodec/libuavs3d.c
 +++ b/libavcodec/libuavs3d.c
@@ -18,7 +18,7 @@ preserving 10-bit HLG/HDR precision.
  #include "uavs3d.h"
  
  typedef struct uavs3d_context {
-@@ -66,6 +69,68 @@
+@@ -66,6 +69,58 @@
      return 0;
  }
  
@@ -34,19 +34,15 @@ preserving 10-bit HLG/HDR precision.
 +
 +    for (int y = 0; y < dst_h; y++) {
 +        const uint16_t *r0 = src_y + (2 * y) * src_y_stride;
-+        const uint16_t *r1 = r0 + src_y_stride;
 +        uint16_t *d = dst_y + y * dst_y_stride;
 +        int x = 0;
 +        for (; x + 8 <= dst_w; x += 8) {
 +            uint16x8x2_t p0 = vld2q_u16(r0 + (x << 1));
-+            uint16x8x2_t p1 = vld2q_u16(r1 + (x << 1));
-+            uint16x8_t a0 = vrhaddq_u16(p0.val[0], p0.val[1]);
-+            uint16x8_t a1 = vrhaddq_u16(p1.val[0], p1.val[1]);
-+            vst1q_u16(d + x, vrhaddq_u16(a0, a1));
++            vst1q_u16(d + x, vrhaddq_u16(p0.val[0], p0.val[1]));
 +        }
 +        for (; x < dst_w; x++) {
 +            int sx = x << 1;
-+            d[x] = (uint16_t)((r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1] + 2) >> 2);
++            d[x] = (uint16_t)((r0[sx] + r0[sx + 1] + 1) >> 1);
 +        }
 +    }
 +
@@ -61,24 +57,18 @@ preserving 10-bit HLG/HDR precision.
 +
 +    for (int y = 0; y < dst_ch; y++) {
 +        const uint16_t *r0 = src_uv + (2 * y) * src_uv_stride;
-+        const uint16_t *r1 = r0 + src_uv_stride;
 +        uint16_t *du = dst_u + y * dst_u_stride;
 +        uint16_t *dv = dst_v + y * dst_v_stride;
 +        int x = 0;
 +        for (; x + 8 <= dst_cw; x += 8) {
 +            uint16x8x4_t p0 = vld4q_u16(r0 + (x << 2));
-+            uint16x8x4_t p1 = vld4q_u16(r1 + (x << 2));
-+            uint16x8_t u0 = vrhaddq_u16(p0.val[0], p0.val[2]);
-+            uint16x8_t u1 = vrhaddq_u16(p1.val[0], p1.val[2]);
-+            uint16x8_t v0 = vrhaddq_u16(p0.val[1], p0.val[3]);
-+            uint16x8_t v1 = vrhaddq_u16(p1.val[1], p1.val[3]);
-+            vst1q_u16(du + x, vrhaddq_u16(u0, u1));
-+            vst1q_u16(dv + x, vrhaddq_u16(v0, v1));
++            vst1q_u16(du + x, vrhaddq_u16(p0.val[0], p0.val[2]));
++            vst1q_u16(dv + x, vrhaddq_u16(p0.val[1], p0.val[3]));
 +        }
 +        for (; x < dst_cw; x++) {
 +            int sx = x << 2;
-+            du[x] = (uint16_t)((r0[sx] + r0[sx + 2] + r1[sx] + r1[sx + 2] + 2) >> 2);
-+            dv[x] = (uint16_t)((r0[sx + 1] + r0[sx + 3] + r1[sx + 1] + r1[sx + 3] + 2) >> 2);
++            du[x] = (uint16_t)((r0[sx] + r0[sx + 2] + 1) >> 1);
++            dv[x] = (uint16_t)((r0[sx + 1] + r0[sx + 3] + 1) >> 1);
 +        }
 +    }
 +}
@@ -87,7 +77,7 @@ preserving 10-bit HLG/HDR precision.
  static void uavs3d_output_callback(uavs3d_io_frm_t *dec_frame) {
      uavs3d_io_frm_t frm_out;
      AVFrame *frm = (AVFrame *)dec_frame->priv;
-@@ -90,6 +156,15 @@
+@@ -90,6 +146,15 @@
              frm->flags &= ~AV_FRAME_FLAG_KEY;
      }
  
@@ -103,7 +93,7 @@ preserving 10-bit HLG/HDR precision.
      for (i = 0; i < 3; i++) {
          frm_out.width [i] = dec_frame->width[i];
          frm_out.height[i] = dec_frame->height[i];
-@@ -118,7 +193,18 @@
+@@ -118,7 +183,18 @@
      }
      avctx->has_b_frames = seqh->output_reorder_delay;
      avctx->pix_fmt = seqh->bit_depth_internal == 8 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUV420P10;
@@ -123,3 +113,14 @@ preserving 10-bit HLG/HDR precision.
      if (ret < 0)
          return ret;
      h->got_seqhdr = 1;
+@@ -191,6 +267,10 @@
+     uavs3d_cfg_t cdsc;
+ 
+     cdsc.frm_threads = avctx->thread_count > 0 ? avctx->thread_count : av_cpu_count();
++#if defined(__aarch64__)
++    if (cdsc.frm_threads >= 8)
++        cdsc.frm_threads = 7;
++#endif
+     cdsc.check_md5 = 0;
+     h->dec_handle = uavs3d_create(&cdsc, uavs3d_output_callback, NULL);
+     h->got_seqhdr = 0;
