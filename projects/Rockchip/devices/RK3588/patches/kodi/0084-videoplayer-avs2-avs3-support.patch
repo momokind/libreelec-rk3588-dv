@@ -6,11 +6,25 @@ Subject: [PATCH] videoplayer: enable AVS2/AVS3 multithread decoding, TS probe,
 
 Force software multithreaded decoding for AVS2/AVS3 with thread_count capped at CPUCount (avoiding 6-thread contention on 4-core CPUs while keeping CPUCount*3/2 for other codecs), bypass TS optimization skip for AVS2/AVS3, and register .avs2/.avs3 video extensions.
 ---
+ .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp   | 3 +++
  .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp     | 6 ++++--
  xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp       | 1 +
  xbmc/settings/AdvancedSettings.cpp                          | 2 +-
- 3 files changed, 6 insertions(+), 3 deletions(-)
+ 4 files changed, 9 insertions(+), 3 deletions(-)
 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -313,6 +313,9 @@ int CDVDVideoCodecDRMPRIME::GetBuffer(struct AVCodecContext* avctx, AVFrame* fra
+ 
+ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
+ {
++  if (hints.codec == AV_CODEC_ID_AVS2 || hints.codec == AV_CODEC_ID_AVS3)
++    return false;
++
+   const AVCodec* pCodec = FindDecoder(hints);
+   if (!pCodec)
+   {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 index fa9ad45..a671138 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
