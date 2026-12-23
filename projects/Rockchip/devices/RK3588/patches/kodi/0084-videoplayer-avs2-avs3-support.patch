@@ -15,11 +15,12 @@ Force software multithreaded decoding for AVS2/AVS3 with thread_count capped at 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
-@@ -313,6 +313,9 @@ int CDVDVideoCodecDRMPRIME::GetBuffer(struct AVCodecContext* avctx, AVFrame* fra
+@@ -313,6 +313,10 @@ int CDVDVideoCodecDRMPRIME::GetBuffer(struct AVCodecContext* avctx, AVFrame* fra
  
  bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options)
  {
-+  if (hints.codec == AV_CODEC_ID_AVS2 || hints.codec == AV_CODEC_ID_AVS3)
++  if (hints.codec == AV_CODEC_ID_AVS3 ||
++      (hints.codec == AV_CODEC_ID_AVS2 && (hints.codecOptions & CODEC_FORCE_SOFTWARE)))
 +    return false;
 +
    const AVCodec* pCodec = FindDecoder(hints);

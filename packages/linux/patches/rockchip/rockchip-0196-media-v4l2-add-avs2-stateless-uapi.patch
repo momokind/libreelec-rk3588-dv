@@ -1,0 +1,187 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] media: v4l2: add AVS2 stateless decoder uAPI
+
+Add V4L2_PIX_FMT_AVS2_FRAME, V4L2_CTRL_TYPE_AVS2_FRAME,
+V4L2_CID_STATELESS_AVS2_FRAME, and struct v4l2_ctrl_avs2_frame for
+stateless AVS2-P2 (IEEE 1857.4) hardware video decoders such as
+Rockchip RK3588 RKVDEC2 (VDPU381).
+
+--- a/include/uapi/linux/videodev2.h
++++ b/include/uapi/linux/videodev2.h
+@@ -775,6 +775,7 @@
+ #define V4L2_PIX_FMT_H264_SLICE v4l2_fourcc('S', '2', '6', '4') /* H264 parsed slices */
+ #define V4L2_PIX_FMT_HEVC_SLICE v4l2_fourcc('S', '2', '6', '5') /* HEVC parsed slices */
+ #define V4L2_PIX_FMT_AV1_FRAME v4l2_fourcc('A', 'V', '1', 'F') /* AV1 parsed frame */
++#define V4L2_PIX_FMT_AVS2_FRAME v4l2_fourcc('A', 'V', 'S', '2') /* AVS2 parsed frame */
+ #define V4L2_PIX_FMT_SPK      v4l2_fourcc('S', 'P', 'K', '0') /* Sorenson Spark */
+ #define V4L2_PIX_FMT_RV30     v4l2_fourcc('R', 'V', '3', '0') /* RealVideo 8 */
+ #define V4L2_PIX_FMT_RV40     v4l2_fourcc('R', 'V', '4', '0') /* RealVideo 9 & 10 */
+@@ -1992,6 +1993,8 @@
+ 	V4L2_CTRL_TYPE_AV1_TILE_GROUP_ENTRY = 0x281,
+ 	V4L2_CTRL_TYPE_AV1_FRAME	    = 0x282,
+ 	V4L2_CTRL_TYPE_AV1_FILM_GRAIN	    = 0x283,
++
++	V4L2_CTRL_TYPE_AVS2_FRAME	    = 0x290,
+ };
+ 
+ /*  Used in the VIDIOC_QUERYCTRL ioctl for querying controls */
+--- a/include/uapi/linux/v4l2-controls.h
++++ b/include/uapi/linux/v4l2-controls.h
+@@ -3495,4 +3495,86 @@
+ 	__u32 min_display_mastering_luminance;
+ };
+ 
++/* Stateless AVS2 controls */
++#define V4L2_CID_STATELESS_AVS2_FRAME	(V4L2_CID_CODEC_STATELESS_BASE + 600)
++
++#define V4L2_AVS2_MAX_REF_PICS		8
++
++#define V4L2_AVS2_SEQ_FLAG_PROGRESSIVE			(1U << 0)
++#define V4L2_AVS2_SEQ_FLAG_FIELD_CODED			(1U << 1)
++#define V4L2_AVS2_SEQ_FLAG_MULTI_HYPOTHESIS_SKIP	(1U << 2)
++#define V4L2_AVS2_SEQ_FLAG_DUAL_HYPOTHESIS_PRED		(1U << 3)
++#define V4L2_AVS2_SEQ_FLAG_WEIGHTED_SKIP		(1U << 4)
++#define V4L2_AVS2_SEQ_FLAG_AMP				(1U << 5)
++#define V4L2_AVS2_SEQ_FLAG_NSQT				(1U << 6)
++#define V4L2_AVS2_SEQ_FLAG_NSIP				(1U << 7)
++#define V4L2_AVS2_SEQ_FLAG_SECONDARY_TRANSFORM		(1U << 8)
++#define V4L2_AVS2_SEQ_FLAG_SAO				(1U << 9)
++#define V4L2_AVS2_SEQ_FLAG_ALF				(1U << 10)
++#define V4L2_AVS2_SEQ_FLAG_PMVR				(1U << 11)
++#define V4L2_AVS2_SEQ_FLAG_CROSS_SLICE_LOOPFILTER	(1U << 12)
++
++#define V4L2_AVS2_PIC_FLAG_SCENE_REFERENCE		(1U << 0)
++#define V4L2_AVS2_PIC_FLAG_BOTTOM_FIELD			(1U << 1)
++#define V4L2_AVS2_PIC_FLAG_FIXED_QP			(1U << 2)
++#define V4L2_AVS2_PIC_FLAG_LOOP_FILTER_DISABLE		(1U << 3)
++
++/* AVS2 picture types matching hardware coding */
++#define V4L2_AVS2_PIC_TYPE_I		0
++#define V4L2_AVS2_PIC_TYPE_P		1
++#define V4L2_AVS2_PIC_TYPE_B		2
++#define V4L2_AVS2_PIC_TYPE_F		3
++#define V4L2_AVS2_PIC_TYPE_G		4
++#define V4L2_AVS2_PIC_TYPE_GB		5
++#define V4L2_AVS2_PIC_TYPE_S		6
++
++struct v4l2_ctrl_avs2_frame {
++	/* Sequence header */
++	__u16 pic_width_in_luma_samples;
++	__u16 pic_height_in_luma_samples;
++	__u8  chroma_format_idc;
++	__u8  bit_depth_luma_minus8;
++	__u8  bit_depth_chroma_minus8;
++	__u8  lcu_size;
++	__u32 seq_flags;
++
++	/* Picture header */
++	__u8  picture_type;
++	__u8  picture_qp;
++	__s8  alpha_c_offset;
++	__s8  beta_offset;
++	__u32 pic_flags;
++	__s32 cur_poc;
++
++	/* Reference picture list */
++	__u8  ref_pic_num;
++	__u8  scene_ref_enable;
++	__u8  scene_ref_replace_pos;
++	__u8  reserved0;
++	__s32 ref_poc_list[V4L2_AVS2_MAX_REF_PICS];
++	__u64 ref_timestamps[V4L2_AVS2_MAX_REF_PICS];
++	__s32 scene_ref_poc;
++	__u32 reserved1;
++	__u64 scene_ref_timestamp;
++
++	/* Weight quantization matrix */
++	__u8  pic_weight_quant_enable_flag;
++	__s8  chroma_quant_param_delta_cb;
++	__s8  chroma_quant_param_delta_cr;
++	__u8  reserved2;
++	__u8  wq_matrix_4x4[16];
++	__u8  wq_matrix_8x8[64];
++
++	/* ALF parameters */
++	__u8  enable_pic_alf_y;
++	__u8  enable_pic_alf_cb;
++	__u8  enable_pic_alf_cr;
++	__u8  alf_filter_num_minus1;
++	__u8  alf_coeff_idx_tab[16];
++	__s8  alf_coeff_y[16][9];
++	__s8  alf_coeff_cb[9];
++	__s8  alf_coeff_cr[9];
++	__u8  reserved3[2];
++};
++
+ #endif
+--- a/include/media/v4l2-ctrls.h
++++ b/include/media/v4l2-ctrls.h
+@@ -83,6 +83,7 @@
+ 	struct v4l2_ctrl_hevc_slice_params *p_hevc_slice_params;
+ 	struct v4l2_ctrl_vp9_compressed_hdr *p_vp9_compressed_hdr_probs;
+ 	struct v4l2_ctrl_vp9_frame *p_vp9_frame;
++	struct v4l2_ctrl_avs2_frame *p_avs2_frame;
+ 	struct v4l2_ctrl_hdr10_cll_info *p_hdr10_cll;
+ 	struct v4l2_ctrl_hdr10_mastering_display *p_hdr10_mastering;
+ 	struct v4l2_area *p_area;
+--- a/drivers/media/v4l2-core/v4l2-ctrls-core.c
++++ b/drivers/media/v4l2-core/v4l2-ctrls-core.c
+@@ -415,6 +415,9 @@
+ 	case V4L2_CTRL_TYPE_VP9_FRAME:
+ 		pr_cont("VP9_FRAME");
+ 		break;
++	case V4L2_CTRL_TYPE_AVS2_FRAME:
++		pr_cont("AVS2_FRAME");
++		break;
+ 	case V4L2_CTRL_TYPE_HEVC_SPS:
+ 		pr_cont("HEVC_SPS");
+ 		break;
+@@ -1339,6 +1342,8 @@
+ 		break;
+ 	case V4L2_CTRL_TYPE_AV1_FILM_GRAIN:
+ 		return validate_av1_film_grain(p);
++	case V4L2_CTRL_TYPE_AVS2_FRAME:
++		break;
+ 
+ 	case V4L2_CTRL_TYPE_AREA:
+ 		area = p;
+@@ -2052,6 +2057,9 @@
+ 	case V4L2_CTRL_TYPE_VP9_FRAME:
+ 		elem_size = sizeof(struct v4l2_ctrl_vp9_frame);
+ 		break;
++	case V4L2_CTRL_TYPE_AVS2_FRAME:
++		elem_size = sizeof(struct v4l2_ctrl_avs2_frame);
++		break;
+ 	case V4L2_CTRL_TYPE_AV1_SEQUENCE:
+ 		elem_size = sizeof(struct v4l2_ctrl_av1_sequence);
+ 		break;
+--- a/drivers/media/v4l2-core/v4l2-ctrls-defs.c
++++ b/drivers/media/v4l2-core/v4l2-ctrls-defs.c
+@@ -1239,6 +1239,7 @@
+ 	case V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY:		return "AV1 Tile Group Entry";
+ 	case V4L2_CID_STATELESS_AV1_FRAME:			return "AV1 Frame Parameters";
+ 	case V4L2_CID_STATELESS_AV1_FILM_GRAIN:			return "AV1 Film Grain";
++	case V4L2_CID_STATELESS_AVS2_FRAME:			return "AVS2 Frame Parameters";
+ 
+ 	/* Colorimetry controls */
+ 	/* Keep the order of the 'case's the same as in v4l2-controls.h! */
+@@ -1607,6 +1608,9 @@
+ 	case V4L2_CID_STATELESS_AV1_FILM_GRAIN:
+ 		*type = V4L2_CTRL_TYPE_AV1_FILM_GRAIN;
+ 		break;
++	case V4L2_CID_STATELESS_AVS2_FRAME:
++		*type = V4L2_CTRL_TYPE_AVS2_FRAME;
++		break;
+ 	case V4L2_CID_UNIT_CELL_SIZE:
+ 		*type = V4L2_CTRL_TYPE_AREA;
+ 		*flags |= V4L2_CTRL_FLAG_READ_ONLY;
+--- a/drivers/media/v4l2-core/v4l2-ioctl.c
++++ b/drivers/media/v4l2-core/v4l2-ioctl.c
+@@ -1515,6 +1515,7 @@
+ 		case V4L2_PIX_FMT_VP9:		descr = "VP9"; break;
+ 		case V4L2_PIX_FMT_VP9_FRAME:    descr = "VP9 Frame"; break;
+ 		case V4L2_PIX_FMT_HEVC:		descr = "HEVC"; break; /* aka H.265 */
+ 		case V4L2_PIX_FMT_HEVC_SLICE:	descr = "HEVC Parsed Slice Data"; break;
++		case V4L2_PIX_FMT_AVS2_FRAME:	descr = "AVS2 Frame"; break;
+ 		case V4L2_PIX_FMT_FWHT:		descr = "FWHT"; break; /* used in vicodec */
+ 		case V4L2_PIX_FMT_FWHT_STATELESS:	descr = "FWHT Stateless"; break; /* used in vicodec */

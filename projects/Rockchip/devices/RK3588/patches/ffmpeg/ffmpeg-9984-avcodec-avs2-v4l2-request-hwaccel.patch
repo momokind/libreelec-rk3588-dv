@@ -1,0 +1,1643 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] avcodec: add native AVS2 hwaccel decoder with v4l2-request backend
+
+Add a lightweight hardware-accelerated AVS2-P2 (IEEE 1857.4 / GB/T 33475.2)
+decoder (ff_avs2_decoder) and V4L2 Request API backend (v4l2_request_avs2)
+for stateless AVS2 hardware decoders such as Rockchip RK3588 RKVDEC2 (VDPU381).
+libdavs2 remains the default software decoder when hardware decoding is not
+available.
+
+--- a/configure
++++ b/configure
+@@ -3426,6 +3426,8 @@
+ av1_nvdec_hwaccel_select="av1_decoder"
+ av1_v4l2request_hwaccel_deps="v4l2_request av1_v4l2_request"
+ av1_v4l2request_hwaccel_select="av1_decoder"
++avs2_v4l2request_hwaccel_deps="v4l2_request"
++avs2_v4l2request_hwaccel_select="avs2_decoder"
+ av1_vaapi_hwaccel_deps="vaapi VADecPictureParameterBufferAV1_bit_depth_idx"
+ av1_vaapi_hwaccel_select="av1_decoder"
+ av1_vdpau_hwaccel_deps="vdpau VdpPictureInfoAV1"
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -274,5 +274,6 @@
+ OBJS-$(CONFIG_AURA_DECODER)            += cyuv.o
+ OBJS-$(CONFIG_AURA2_DECODER)           += aura.o
+ OBJS-$(CONFIG_AV1_DECODER)             += av1dec.o av1_parse.o
++OBJS-$(CONFIG_AVS2_DECODER)            += avs2dec.o avs2.o
+ OBJS-$(CONFIG_AV1_CUVID_DECODER)       += cuviddec.o
+ OBJS-$(CONFIG_AV1_D3D12VA_ENCODER)     += d3d12va_encode_av1.o av1_levels.o
+@@ -1050,5 +1051,6 @@
+ OBJS-$(CONFIG_AV1_D3D12VA_HWACCEL)        += dxva2_av1.o d3d12va_av1.o
+ OBJS-$(CONFIG_AV1_NVDEC_HWACCEL)          += nvdec_av1.o
+ OBJS-$(CONFIG_AV1_V4L2REQUEST_HWACCEL)    += v4l2_request_av1.o
++OBJS-$(CONFIG_AVS2_V4L2REQUEST_HWACCEL)   += v4l2_request_avs2.o
+ OBJS-$(CONFIG_AV1_VAAPI_HWACCEL)          += vaapi_av1.o
+ OBJS-$(CONFIG_AV1_VDPAU_HWACCEL)          += vdpau_av1.o
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -846,5 +846,6 @@
+ extern const FFCodec ff_libaom_av1_decoder;
+ /* hwaccel hooks only, so prefer external decoders */
+ extern const FFCodec ff_av1_decoder;
++extern const FFCodec ff_avs2_decoder;
+ extern const FFCodec ff_av1_cuvid_decoder;
+ extern const FFCodec ff_av1_d3d12va_encoder;
+--- a/libavcodec/hwaccels.h
++++ b/libavcodec/hwaccels.h
+@@ -26,5 +26,6 @@
+ extern const struct FFHWAccel ff_av1_dxva2_hwaccel;
+ extern const struct FFHWAccel ff_av1_nvdec_hwaccel;
+ extern const struct FFHWAccel ff_av1_v4l2request_hwaccel;
++extern const struct FFHWAccel ff_avs2_v4l2request_hwaccel;
+ extern const struct FFHWAccel ff_av1_vaapi_hwaccel;
+ extern const struct FFHWAccel ff_av1_vdpau_hwaccel;
+--- /dev/null
++++ b/libavcodec/avs2dec.h
+@@ -0,0 +1,171 @@
++/*
++ * AVS2-P2 (IEEE 1857.4 / GB/T 33475.2) hardware-accelerated decoder
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#ifndef AVCODEC_AVS2DEC_H
++#define AVCODEC_AVS2DEC_H
++
++#include <stdint.h>
++
++#include "libavutil/buffer.h"
++#include "libavutil/frame.h"
++#include "avcodec.h"
++
++#define AVS2_MAX_REFS           8
++#define AVS2_MAX_RPS_NUM        64
++#define AVS2_MAX_DPB_SIZE       16
++#define AVS2_DOI_CYCLE          256
++#define AVS2_ALF_MAX_FILTERS    16
++#define AVS2_ALF_MAX_COEFS      9
++
++enum AVS2PicType {
++    AVS2_PIC_I  = 0,
++    AVS2_PIC_P  = 1,
++    AVS2_PIC_B  = 2,
++    AVS2_PIC_F  = 3,
++    AVS2_PIC_G  = 4,
++    AVS2_PIC_GB = 5,
++    AVS2_PIC_S  = 6,
++};
++
++typedef struct AVS2Rps {
++    uint8_t refered_by_others;
++    uint8_t num_of_ref;
++    uint8_t ref_pic[AVS2_MAX_REFS];
++    uint8_t num_to_remove;
++    uint8_t remove_pic[AVS2_MAX_REFS];
++} AVS2Rps;
++
++typedef struct AVS2SeqHeader {
++    uint8_t  profile_id;
++    uint8_t  level_id;
++    uint8_t  progressive_sequence;
++    uint8_t  field_coded_sequence;
++    uint16_t width;
++    uint16_t height;
++    uint8_t  chroma_format;
++    uint8_t  sample_precision;
++    uint8_t  encoding_precision;
++    uint8_t  bit_depth;
++    uint8_t  aspect_ratio;
++    uint8_t  frame_rate_code;
++    uint8_t  low_delay;
++    uint8_t  enable_temporal_id;
++    uint8_t  lcu_size;
++    uint8_t  enable_weighted_quant;
++    uint8_t  seq_wq_matrix_4x4[16];
++    uint8_t  seq_wq_matrix_8x8[64];
++    uint8_t  enable_background_picture;
++    uint8_t  enable_mhp_skip;
++    uint8_t  enable_dhp;
++    uint8_t  enable_wsm;
++    uint8_t  enable_amp;
++    uint8_t  enable_nsqt;
++    uint8_t  enable_nsip;
++    uint8_t  enable_2nd_transform;
++    uint8_t  enable_sao;
++    uint8_t  enable_alf;
++    uint8_t  enable_pmvr;
++    uint8_t  num_of_rps;
++    AVS2Rps  seq_rps[AVS2_MAX_RPS_NUM];
++    uint8_t  picture_reorder_delay;
++    uint8_t  enable_clf;
++} AVS2SeqHeader;
++
++typedef struct AVS2PicHeader {
++    uint8_t  picture_type;
++    uint8_t  picture_coding_type;
++    uint8_t  background_picture_flag;
++    uint8_t  background_picture_output_flag;
++    uint8_t  background_pred_flag;
++    uint8_t  background_reference_flag;
++    int32_t  doi;
++    int32_t  poi;
++    uint8_t  temporal_id;
++    uint32_t picture_output_delay;
++    uint8_t  progressive_frame;
++    uint8_t  picture_structure;
++    uint8_t  top_field_first;
++    uint8_t  repeat_first_field;
++    uint8_t  is_top_field;
++    uint8_t  fixed_picture_qp;
++    uint8_t  picture_qp;
++    uint8_t  enable_loop_filter;
++    int8_t   alpha_c_offset;
++    int8_t   beta_offset;
++    int8_t   chroma_quant_param_delta_cb;
++    int8_t   chroma_quant_param_delta_cr;
++    uint8_t  enable_pic_weight_quant;
++    uint8_t  wq_matrix_4x4[16];
++    uint8_t  wq_matrix_8x8[64];
++    uint8_t  enable_pic_alf_y;
++    uint8_t  enable_pic_alf_cb;
++    uint8_t  enable_pic_alf_cr;
++    uint8_t  alf_filter_num;
++    uint8_t  alf_coeff_idx_tab[AVS2_ALF_MAX_FILTERS];
++    int8_t   alf_coeff_y[AVS2_ALF_MAX_FILTERS][AVS2_ALF_MAX_COEFS];
++    int8_t   alf_coeff_cb[AVS2_ALF_MAX_COEFS];
++    int8_t   alf_coeff_cr[AVS2_ALF_MAX_COEFS];
++    AVS2Rps  cur_rps;
++} AVS2PicHeader;
++
++typedef struct AVS2Frame {
++    AVFrame    *f;
++    AVBufferRef *hwaccel_priv_buf;
++    void       *hwaccel_picture_private;
++
++    int         in_use;
++    int32_t     doi;
++    int32_t     poi;
++    uint32_t    out_delay;
++    uint8_t     picture_type;
++    uint8_t     invisible;
++    uint8_t     is_output;
++    uint8_t     refered_by_others;
++    uint8_t     refered_by_scene;
++} AVS2Frame;
++
++typedef struct AVS2DecContext {
++    const AVClass *class;
++    AVCodecContext *avctx;
++
++    AVS2SeqHeader seq;
++    AVS2PicHeader ph;
++    int           got_seq;
++    int           configured;
++    int           configured_width;
++    int           configured_height;
++    int           configured_bit_depth;
++
++    /* Color description from sequence display extension */
++    int           got_color_desc;
++    uint8_t       sample_range;
++    uint8_t       color_primaries;
++    uint8_t       color_trc;
++    uint8_t       colorspace;
++
++    /* DPB state */
++    AVS2Frame     dpb[AVS2_MAX_DPB_SIZE];
++    AVS2Frame    *cur_frame;
++    AVS2Frame    *refs[AVS2_MAX_REFS];
++    AVS2Frame    *scene_ref;
++    uint8_t       num_of_ref;
++    uint8_t       scene_ref_enable;
++    uint8_t       scene_ref_replace_pos;
++
++    int32_t       prev_doi;
++    int32_t       output_poi;
++    int32_t       tr_wrap_cnt;
++    int           draining;
++
++    AVPacket     *pkt;
++} AVS2DecContext;
++
++#endif /* AVCODEC_AVS2DEC_H */
+--- /dev/null
++++ b/libavcodec/avs2dec.c
+@@ -0,0 +1,1149 @@
++/*
++ * AVS2-P2 (IEEE 1857.4 / GB/T 33475.2) hardware-accelerated decoder
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include "config_components.h"
++
++#include <limits.h>
++#include <string.h>
++
++#include "libavutil/avassert.h"
++#include "libavutil/common.h"
++#include "libavutil/log.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++
++#include "avcodec.h"
++#include "avs2.h"
++#include "avs2dec.h"
++#include "codec_internal.h"
++#include "decode.h"
++#include "hwaccel_internal.h"
++#include "hwconfig.h"
++
++#define AVS2_SEQ_START_CODE     0xB0
++#define AVS2_SEQ_END_CODE       0xB1
++#define AVS2_USER_DATA_CODE     0xB2
++#define AVS2_I_PIC_START_CODE   0xB3
++#define AVS2_EXT_START_CODE     0xB5
++#define AVS2_PB_PIC_START_CODE  0xB6
++#define AVS2_VIDEO_EDIT_CODE    0xB7
++#define AVS2_SLICE_MAX_CODE     0x8F
++
++#define AVS2_NO_VAL             (-1)
++#define AVS2_MAX_POC_DISTANCE   128
++
++/* =========================================================================
++ * Bitstream reader with AVS2 0x00 0x00 0x02 emulation prevention (6 zero bits)
++ * ========================================================================= */
++typedef struct AVS2BitReader {
++    const uint8_t *data;
++    int            bytes_left;
++    uint32_t       curr_byte;
++    int            bits_left;
++    uint32_t       prev_two_bytes;
++    int            error;
++} AVS2BitReader;
++
++static void avs2_br_init(AVS2BitReader *br, const uint8_t *buf, int size)
++{
++    br->data = buf;
++    br->bytes_left = size;
++    br->curr_byte = 0;
++    br->bits_left = 0;
++    br->prev_two_bytes = 0xffff;
++    br->error = 0;
++}
++
++static int avs2_br_refill(AVS2BitReader *br)
++{
++    if (br->bytes_left < 1) {
++        br->error = 1;
++        return -1;
++    }
++
++    if (*br->data == 0x02 && (br->prev_two_bytes & 0xffff) == 0) {
++        /* AVS2 emulation prevention: 0x000002 -> 6 zero bits */
++        br->curr_byte = 0;
++        br->bits_left = 6;
++        br->data++;
++    } else {
++        br->curr_byte = *br->data++;
++        br->bits_left = 8;
++    }
++
++    br->prev_two_bytes = ((br->prev_two_bytes << 8) | br->curr_byte) & 0xffff;
++    br->bytes_left--;
++    return 0;
++}
++
++static uint32_t avs2_read_bits(AVS2BitReader *br, int n)
++{
++    uint32_t out = 0;
++
++    if (n <= 0 || br->error)
++        return 0;
++
++    while (n > 0) {
++        if (br->bits_left == 0) {
++            if (avs2_br_refill(br) < 0)
++                return 0;
++        }
++        if (n <= br->bits_left) {
++            out = (out << n) | ((br->curr_byte >> (br->bits_left - n)) & ((1U << n) - 1));
++            br->bits_left -= n;
++            break;
++        } else {
++            int take = br->bits_left;
++            out = (out << take) | (br->curr_byte & ((1U << take) - 1));
++            br->bits_left = 0;
++            n -= take;
++        }
++    }
++    return out;
++}
++
++static inline uint32_t avs2_read1(AVS2BitReader *br)
++{
++    return avs2_read_bits(br, 1);
++}
++
++static inline void avs2_skip_bits(AVS2BitReader *br, int n)
++{
++    while (n > 16) {
++        avs2_read_bits(br, 16);
++        n -= 16;
++    }
++    if (n > 0)
++        avs2_read_bits(br, n);
++}
++
++static uint32_t avs2_read_ue(AVS2BitReader *br)
++{
++    int leading_zeros = 0;
++    uint32_t suffix;
++
++    while (!br->error && avs2_read1(br) == 0) {
++        leading_zeros++;
++        if (leading_zeros > 31) {
++            br->error = 1;
++            return 0;
++        }
++    }
++    if (leading_zeros == 0)
++        return 0;
++
++    suffix = avs2_read_bits(br, leading_zeros);
++    return ((1U << leading_zeros) - 1) + suffix;
++}
++
++static int32_t avs2_read_se(AVS2BitReader *br)
++{
++    uint32_t code = avs2_read_ue(br);
++    if (code & 1)
++        return (int32_t)((code + 1) >> 1);
++    return -(int32_t)(code >> 1);
++}
++
++/* =========================================================================
++ * Default Weight Quantization Tables (GB/T 33475.2)
++ * ========================================================================= */
++static const uint8_t avs2_wq_param_default[2][6] = {
++    { 67, 71, 71, 80, 80, 106 },
++    { 64, 49, 53, 58, 58, 64  },
++};
++
++static const uint8_t avs2_wq_default_4x4[16] = {
++    64, 64, 64, 68,
++    64, 64, 68, 72,
++    64, 68, 76, 80,
++    72, 76, 84, 96,
++};
++
++static const uint8_t avs2_wq_default_8x8[64] = {
++     64,  64,  64,  64,  68,  68,  72,  76,
++     64,  64,  64,  68,  72,  76,  84,  92,
++     64,  64,  68,  72,  76,  80,  88, 100,
++     64,  68,  72,  80,  84,  92, 100,  28,
++     68,  72,  80,  84,  92, 104, 112, 128,
++     76,  80,  84,  92, 104, 116, 132, 152,
++     96, 100, 104, 116, 124, 140, 164, 188,
++    104, 108, 116, 128, 152, 172, 192, 216,
++};
++
++static const uint8_t avs2_wq_model_8x8[4][64] = {
++    {
++        0, 0, 0, 4, 4, 4, 5, 5,
++        0, 0, 3, 3, 3, 3, 5, 5,
++        0, 3, 2, 2, 1, 1, 5, 5,
++        4, 3, 2, 2, 1, 5, 5, 5,
++        4, 3, 1, 1, 5, 5, 5, 5,
++        4, 3, 1, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++    }, {
++        0, 0, 0, 4, 4, 4, 5, 5,
++        0, 0, 4, 4, 4, 4, 5, 5,
++        0, 3, 2, 2, 2, 1, 5, 5,
++        3, 3, 2, 2, 1, 5, 5, 5,
++        3, 3, 2, 1, 5, 5, 5, 5,
++        3, 3, 1, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++    }, {
++        0, 0, 0, 4, 4, 3, 5, 5,
++        0, 0, 4, 4, 3, 2, 5, 5,
++        0, 4, 4, 3, 2, 1, 5, 5,
++        4, 4, 3, 2, 1, 5, 5, 5,
++        4, 3, 2, 1, 5, 5, 5, 5,
++        3, 2, 1, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++    }, {
++        0, 0, 0, 3, 2, 1, 5, 5,
++        0, 0, 4, 3, 2, 1, 5, 5,
++        0, 4, 4, 3, 2, 1, 5, 5,
++        3, 3, 3, 3, 2, 5, 5, 5,
++        2, 2, 2, 2, 5, 5, 5, 5,
++        1, 1, 1, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++        5, 5, 5, 5, 5, 5, 5, 5,
++    },
++};
++
++static const uint8_t avs2_wq_model_4x4[4][16] = {
++    { 0, 4, 3, 5, 4, 2, 1, 5, 3, 1, 1, 5, 5, 5, 5, 5 },
++    { 0, 4, 4, 5, 3, 2, 2, 5, 3, 2, 1, 5, 5, 5, 5, 5 },
++    { 0, 4, 3, 5, 4, 3, 2, 5, 3, 2, 1, 5, 5, 5, 5, 5 },
++    { 0, 3, 1, 5, 3, 4, 2, 5, 1, 2, 2, 5, 5, 5, 5, 5 },
++};
++
++/* =========================================================================
++ * Header Parsers
++ * ========================================================================= */
++static int parse_one_rps(AVS2BitReader *br, AVS2Rps *rps)
++{
++    int j;
++
++    memset(rps, 0, sizeof(*rps));
++    rps->refered_by_others = avs2_read1(br);
++    rps->num_of_ref = avs2_read_bits(br, 3);
++    if (rps->num_of_ref > AVS2_MAX_REFS)
++        return AVERROR_INVALIDDATA;
++
++    for (j = 0; j < rps->num_of_ref; j++)
++        rps->ref_pic[j] = avs2_read_bits(br, 6);
++
++    rps->num_to_remove = avs2_read_bits(br, 3);
++    if (rps->num_to_remove > AVS2_MAX_REFS)
++        return AVERROR_INVALIDDATA;
++
++    for (j = 0; j < rps->num_to_remove; j++)
++        rps->remove_pic[j] = avs2_read_bits(br, 6);
++
++    avs2_read1(br); /* marker bit */
++    return br->error ? AVERROR_INVALIDDATA : 0;
++}
++
++static int parse_sequence_header(AVS2DecContext *s, const uint8_t *buf, int size)
++{
++    AVS2BitReader br;
++    AVS2SeqHeader vsh;
++    int i, ret;
++
++    avs2_br_init(&br, buf, size);
++    memset(&vsh, 0, sizeof(vsh));
++
++    vsh.profile_id = avs2_read_bits(&br, 8);
++    if (vsh.profile_id != 0x12 && vsh.profile_id != 0x20 && vsh.profile_id != 0x22) {
++        av_log(s->avctx, AV_LOG_ERROR, "Unsupported AVS2 profile_id 0x%02x\n", vsh.profile_id);
++        return AVERROR_PATCHWELCOME;
++    }
++
++    vsh.level_id = avs2_read_bits(&br, 8);
++    vsh.progressive_sequence = avs2_read1(&br);
++    vsh.field_coded_sequence = avs2_read1(&br);
++    vsh.width = avs2_read_bits(&br, 14);
++    vsh.height = avs2_read_bits(&br, 14);
++    if (vsh.width < 16 || vsh.height < 16)
++        return AVERROR_INVALIDDATA;
++
++    vsh.chroma_format = avs2_read_bits(&br, 2);
++    if (vsh.chroma_format != 1) {
++        av_log(s->avctx, AV_LOG_ERROR, "Unsupported AVS2 chroma_format %u\n", vsh.chroma_format);
++        return AVERROR_PATCHWELCOME;
++    }
++
++    vsh.sample_precision = avs2_read_bits(&br, 3);
++    if (vsh.profile_id == 0x22)
++        vsh.encoding_precision = avs2_read_bits(&br, 3);
++    else
++        vsh.encoding_precision = 1;
++
++    if (vsh.encoding_precision < 1 || vsh.encoding_precision > 2)
++        return AVERROR_INVALIDDATA;
++    vsh.bit_depth = 6 + (vsh.encoding_precision << 1);
++
++    vsh.aspect_ratio = avs2_read_bits(&br, 4);
++    vsh.frame_rate_code = avs2_read_bits(&br, 4);
++    avs2_skip_bits(&br, 18); /* bit_rate_lower */
++    avs2_read1(&br);         /* marker */
++    avs2_skip_bits(&br, 12); /* bit_rate_upper */
++    vsh.low_delay = avs2_read1(&br);
++    avs2_read1(&br);         /* marker */
++    vsh.enable_temporal_id = avs2_read1(&br);
++    avs2_skip_bits(&br, 18); /* bbv_buffer_size */
++    vsh.lcu_size = avs2_read_bits(&br, 3);
++    if (vsh.lcu_size < 4 || vsh.lcu_size > 6)
++        return AVERROR_INVALIDDATA;
++
++    vsh.enable_weighted_quant = avs2_read1(&br);
++    if (vsh.enable_weighted_quant) {
++        int load_flag = avs2_read1(&br);
++        if (load_flag) {
++            for (i = 0; i < 16; i++)
++                vsh.seq_wq_matrix_4x4[i] = avs2_read_ue(&br);
++            for (i = 0; i < 64; i++)
++                vsh.seq_wq_matrix_8x8[i] = avs2_read_ue(&br);
++        } else {
++            memcpy(vsh.seq_wq_matrix_4x4, avs2_wq_default_4x4, 16);
++            memcpy(vsh.seq_wq_matrix_8x8, avs2_wq_default_8x8, 64);
++        }
++    } else {
++        memset(vsh.seq_wq_matrix_4x4, 64, 16);
++        memset(vsh.seq_wq_matrix_8x8, 64, 64);
++    }
++
++    vsh.enable_background_picture = avs2_read1(&br) ^ 1;
++    vsh.enable_mhp_skip           = avs2_read1(&br);
++    vsh.enable_dhp                = avs2_read1(&br);
++    vsh.enable_wsm                = avs2_read1(&br);
++    vsh.enable_amp                = avs2_read1(&br);
++    vsh.enable_nsqt               = avs2_read1(&br);
++    vsh.enable_nsip               = avs2_read1(&br);
++    vsh.enable_2nd_transform      = avs2_read1(&br);
++    vsh.enable_sao                = avs2_read1(&br);
++    vsh.enable_alf                = avs2_read1(&br);
++    vsh.enable_pmvr               = avs2_read1(&br);
++    avs2_read1(&br); /* marker */
++
++    vsh.num_of_rps = avs2_read_bits(&br, 6);
++    if (vsh.num_of_rps > AVS2_MAX_RPS_NUM)
++        return AVERROR_INVALIDDATA;
++
++    for (i = 0; i < vsh.num_of_rps; i++) {
++        ret = parse_one_rps(&br, &vsh.seq_rps[i]);
++        if (ret < 0)
++            return ret;
++    }
++
++    if (!vsh.low_delay)
++        vsh.picture_reorder_delay = avs2_read_bits(&br, 5);
++    else
++        vsh.picture_reorder_delay = 0;
++
++    vsh.enable_clf = avs2_read1(&br);
++    avs2_skip_bits(&br, 2); /* reserved */
++
++    if (br.error)
++        return AVERROR_INVALIDDATA;
++
++    s->seq = vsh;
++    s->got_seq = 1;
++    return 0;
++}
++
++static void parse_extension_header(AVS2DecContext *s, const uint8_t *buf, int size)
++{
++    AVS2BitReader br;
++    uint32_t ext_id;
++
++    avs2_br_init(&br, buf, size);
++    ext_id = avs2_read_bits(&br, 4);
++    if (ext_id == 2) {
++        /* Sequence display extension */
++        avs2_skip_bits(&br, 3); /* video_format */
++        s->sample_range = avs2_read1(&br);
++        if (avs2_read1(&br)) {
++            s->color_primaries = avs2_read_bits(&br, 8);
++            s->color_trc       = avs2_read_bits(&br, 8);
++            s->colorspace      = avs2_read_bits(&br, 8);
++            if (!br.error)
++                s->got_color_desc = 1;
++        }
++    }
++}
++
++static int parse_pic_alf_coeff(AVS2BitReader *br, int8_t *dst)
++{
++    int j, sum = 0;
++    int32_t c[AVS2_ALF_MAX_COEFS];
++
++    for (j = 0; j < AVS2_ALF_MAX_COEFS; j++) {
++        c[j] = avs2_read_se(br);
++        if (j <= 7)
++            sum += 2 * c[j];
++    }
++    c[8] += (64 - sum);
++    for (j = 0; j < AVS2_ALF_MAX_COEFS; j++)
++        dst[j] = (int8_t)av_clip(c[j], -64, 63);
++
++    return br->error ? AVERROR_INVALIDDATA : 0;
++}
++
++static int parse_pic_alf_params(AVS2BitReader *br, AVS2PicHeader *ph)
++{
++    int i, ret;
++
++    ph->enable_pic_alf_y  = avs2_read1(br);
++    ph->enable_pic_alf_cb = avs2_read1(br);
++    ph->enable_pic_alf_cr = avs2_read1(br);
++
++    if (ph->enable_pic_alf_y) {
++        uint8_t pattern[AVS2_ALF_MAX_FILTERS] = { 0 };
++        uint32_t prev_sym = 0, sym = 0;
++
++        ph->alf_filter_num = avs2_read_ue(br) + 1;
++        if (ph->alf_filter_num > AVS2_ALF_MAX_FILTERS)
++            return AVERROR_INVALIDDATA;
++
++        for (i = 0; i < ph->alf_filter_num; i++) {
++            if (i > 0) {
++                sym = (ph->alf_filter_num != 16) ? avs2_read_ue(br) : 1;
++                if (prev_sym + sym >= AVS2_ALF_MAX_FILTERS)
++                    return AVERROR_INVALIDDATA;
++                pattern[prev_sym + sym] = 1;
++                prev_sym += sym;
++            }
++            ret = parse_pic_alf_coeff(br, ph->alf_coeff_y[i]);
++            if (ret < 0)
++                return ret;
++        }
++
++        ph->alf_coeff_idx_tab[0] = 0;
++        for (i = 1; i < AVS2_ALF_MAX_FILTERS; i++)
++            ph->alf_coeff_idx_tab[i] = pattern[i] ?
++                (ph->alf_coeff_idx_tab[i - 1] + 1) : ph->alf_coeff_idx_tab[i - 1];
++    }
++
++    if (ph->enable_pic_alf_cb) {
++        ret = parse_pic_alf_coeff(br, ph->alf_coeff_cb);
++        if (ret < 0)
++            return ret;
++    }
++
++    if (ph->enable_pic_alf_cr) {
++        ret = parse_pic_alf_coeff(br, ph->alf_coeff_cr);
++        if (ret < 0)
++            return ret;
++    }
++
++    return br->error ? AVERROR_INVALIDDATA : 0;
++}
++
++static int parse_picture_header_common(AVS2DecContext *s, AVS2BitReader *br, AVS2PicHeader *ph)
++{
++    const AVS2SeqHeader *vsh = &s->seq;
++    int i, ret;
++
++    ph->enable_loop_filter = avs2_read1(br) ^ 1;
++    if (ph->enable_loop_filter) {
++        if (avs2_read1(br)) {
++            ph->alpha_c_offset = avs2_read_se(br);
++            ph->beta_offset    = avs2_read_se(br);
++        }
++    }
++
++    if (!(avs2_read1(br))) { /* chroma_quant_param_disable_flag == 0 */
++        ph->chroma_quant_param_delta_cb = avs2_read_se(br);
++        ph->chroma_quant_param_delta_cr = avs2_read_se(br);
++    }
++
++    memset(ph->wq_matrix_4x4, 64, 16);
++    memset(ph->wq_matrix_8x8, 64, 64);
++
++    if (vsh->enable_weighted_quant) {
++        ph->enable_pic_weight_quant = avs2_read1(br);
++        if (ph->enable_pic_weight_quant) {
++            uint32_t data_idx = avs2_read_bits(br, 2);
++            if (data_idx == 0) {
++                memcpy(ph->wq_matrix_4x4, vsh->seq_wq_matrix_4x4, 16);
++                memcpy(ph->wq_matrix_8x8, vsh->seq_wq_matrix_8x8, 64);
++            } else if (data_idx == 1) {
++                uint32_t param_idx, model;
++                int32_t param[6];
++
++                avs2_skip_bits(br, 1); /* reserved */
++                param_idx = avs2_read_bits(br, 2);
++                model = avs2_read_bits(br, 2);
++                if (param_idx == 0) {
++                    for (i = 0; i < 6; i++)
++                        param[i] = avs2_wq_param_default[0][i];
++                } else if (param_idx == 1) {
++                    for (i = 0; i < 6; i++)
++                        param[i] = avs2_read_se(br) + avs2_wq_param_default[1][i];
++                } else if (param_idx == 2) {
++                    for (i = 0; i < 6; i++)
++                        param[i] = avs2_read_se(br) + avs2_wq_param_default[0][i];
++                } else {
++                    for (i = 0; i < 6; i++)
++                        param[i] = 64;
++                }
++                for (i = 0; i < 16; i++)
++                    ph->wq_matrix_4x4[i] = (uint8_t)av_clip_uint8(param[avs2_wq_model_4x4[model][i]]);
++                for (i = 0; i < 64; i++)
++                    ph->wq_matrix_8x8[i] = (uint8_t)av_clip_uint8(param[avs2_wq_model_8x8[model][i]]);
++            } else if (data_idx == 2) {
++                for (i = 0; i < 16; i++)
++                    ph->wq_matrix_4x4[i] = avs2_read_ue(br);
++                for (i = 0; i < 64; i++)
++                    ph->wq_matrix_8x8[i] = avs2_read_ue(br);
++            }
++        }
++    }
++
++    if (vsh->enable_alf) {
++        ret = parse_pic_alf_params(br, ph);
++        if (ret < 0)
++            return ret;
++    }
++
++    return br->error ? AVERROR_INVALIDDATA : 0;
++}
++
++static int parse_picture_header(AVS2DecContext *s, uint8_t start_code,
++                                const uint8_t *buf, int size)
++{
++    AVS2BitReader br;
++    const AVS2SeqHeader *vsh = &s->seq;
++    AVS2PicHeader ph;
++    uint32_t predict;
++    int ret;
++
++    if (!s->got_seq)
++        return AVERROR_INVALIDDATA;
++
++    avs2_br_init(&br, buf, size);
++    memset(&ph, 0, sizeof(ph));
++
++    avs2_skip_bits(&br, 32); /* bbv_delay */
++
++    if (start_code == AVS2_I_PIC_START_CODE) {
++        ph.picture_type = AVS2_PIC_I;
++        if (avs2_read1(&br)) /* time_code_flag */
++            avs2_skip_bits(&br, 24);
++        if (vsh->enable_background_picture) {
++            ph.background_picture_flag = avs2_read1(&br);
++            if (ph.background_picture_flag) {
++                ph.background_picture_output_flag = avs2_read1(&br);
++                ph.picture_type = ph.background_picture_output_flag ? AVS2_PIC_G : AVS2_PIC_GB;
++            }
++        }
++    } else {
++        ph.picture_coding_type = avs2_read_bits(&br, 2);
++        if (vsh->enable_background_picture) {
++            if (ph.picture_coding_type == 1)
++                ph.background_pred_flag = avs2_read1(&br);
++            if (ph.picture_coding_type != 2 && !ph.background_pred_flag)
++                ph.background_reference_flag = avs2_read1(&br);
++        }
++        if (ph.picture_coding_type == 1)
++            ph.picture_type = ph.background_pred_flag ? AVS2_PIC_S : AVS2_PIC_P;
++        else if (ph.picture_coding_type == 2)
++            ph.picture_type = AVS2_PIC_B;
++        else if (ph.picture_coding_type == 3)
++            ph.picture_type = AVS2_PIC_F;
++        else
++            return AVERROR_INVALIDDATA;
++    }
++
++    ph.doi = avs2_read_bits(&br, 8);
++    if (vsh->enable_temporal_id)
++        ph.temporal_id = avs2_read_bits(&br, 3);
++
++    if (!vsh->low_delay) {
++        ph.picture_output_delay = avs2_read_ue(&br);
++        if (ph.picture_output_delay >= 64)
++            return AVERROR_INVALIDDATA;
++    } else {
++        ph.picture_output_delay = 0;
++    }
++
++    predict = avs2_read1(&br);
++    if (predict) {
++        uint32_t rcs_idx = avs2_read_bits(&br, 5);
++        if (rcs_idx >= vsh->num_of_rps)
++            return AVERROR_INVALIDDATA;
++        ph.cur_rps = vsh->seq_rps[rcs_idx];
++    } else {
++        ret = parse_one_rps(&br, &ph.cur_rps);
++        if (ret < 0)
++            return ret;
++    }
++
++    if (vsh->low_delay)
++        avs2_read_ue(&br); /* bbv_check_times */
++
++    ph.progressive_frame = avs2_read1(&br);
++    if (!ph.progressive_frame)
++        ph.picture_structure = avs2_read1(&br);
++    else
++        ph.picture_structure = 1;
++
++    ph.top_field_first    = avs2_read1(&br);
++    ph.repeat_first_field = avs2_read1(&br);
++    if (vsh->field_coded_sequence) {
++        ph.is_top_field = avs2_read1(&br);
++        avs2_skip_bits(&br, 1);
++    }
++
++    ph.fixed_picture_qp = avs2_read1(&br);
++    ph.picture_qp       = avs2_read_bits(&br, 7);
++
++    if (start_code == AVS2_PB_PIC_START_CODE) {
++        if (ph.picture_coding_type != 2 || ph.picture_structure == 0)
++            avs2_skip_bits(&br, 1);
++        avs2_skip_bits(&br, 1); /* enable_random_decodable */
++    }
++
++    ret = parse_picture_header_common(s, &br, &ph);
++    if (ret < 0)
++        return ret;
++
++    s->ph = ph;
++    return 0;
++}
++
++/* =========================================================================
++ * DPB Management (matching Rockchip MPP avs2d_dpb.c)
++ * ========================================================================= */
++static void avs2_frame_unref(AVS2Frame *frm)
++{
++    av_frame_unref(frm->f);
++    av_buffer_unref(&frm->hwaccel_priv_buf);
++    frm->hwaccel_picture_private = NULL;
++    frm->in_use = 0;
++    frm->doi = AVS2_NO_VAL;
++    frm->poi = AVS2_NO_VAL;
++    frm->out_delay = 0;
++    frm->picture_type = 0;
++    frm->invisible = 0;
++    frm->is_output = 0;
++    frm->refered_by_others = 0;
++    frm->refered_by_scene = 0;
++}
++
++static void avs2_compute_doi_poi(AVS2DecContext *s)
++{
++    AVS2PicHeader *ph = &s->ph;
++    int i;
++
++    if (s->prev_doi != AVS2_NO_VAL &&
++        ph->doi != (s->prev_doi + 1) % AVS2_DOI_CYCLE) {
++        for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++            AVS2Frame *p = &s->dpb[i];
++            if (!p->in_use)
++                continue;
++            if (FFABS(ph->doi - (p->doi % AVS2_DOI_CYCLE)) > 1) {
++                p->refered_by_others = 0;
++                p->refered_by_scene = 0;
++            }
++        }
++    }
++
++    if (s->prev_doi != AVS2_NO_VAL && ph->doi < s->prev_doi)
++        s->tr_wrap_cnt++;
++
++    s->prev_doi = ph->doi;
++    ph->doi += s->tr_wrap_cnt * AVS2_DOI_CYCLE;
++
++    if (ph->doi >= (INT_MAX - 2 * AVS2_DOI_CYCLE)) {
++        int32_t wrap_oi = (s->tr_wrap_cnt - 1) * AVS2_DOI_CYCLE;
++        for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++            if (s->dpb[i].in_use) {
++                s->dpb[i].doi -= wrap_oi;
++                s->dpb[i].poi -= wrap_oi;
++            }
++        }
++        ph->doi -= wrap_oi;
++        if (s->output_poi != AVS2_NO_VAL)
++            s->output_poi -= wrap_oi;
++        s->tr_wrap_cnt = 1;
++    }
++
++    if (!s->seq.low_delay)
++        ph->poi = ph->doi + (int32_t)ph->picture_output_delay - (int32_t)s->seq.picture_reorder_delay;
++    else
++        ph->poi = ph->doi;
++
++    if (s->output_poi == AVS2_NO_VAL &&
++        (ph->picture_type == AVS2_PIC_I || ph->picture_type == AVS2_PIC_G))
++        s->output_poi = ph->poi;
++}
++
++static void avs2_dpb_cleanup(AVS2DecContext *s)
++{
++    int i;
++
++    if (s->ph.picture_type == AVS2_PIC_G || s->ph.picture_type == AVS2_PIC_GB) {
++        if (s->scene_ref) {
++            s->scene_ref->refered_by_scene = 0;
++            if (s->scene_ref->picture_type == AVS2_PIC_GB)
++                avs2_frame_unref(s->scene_ref);
++            s->scene_ref = NULL;
++        }
++    }
++
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        AVS2Frame *p = &s->dpb[i];
++        if (!p->in_use)
++            continue;
++        if (FFABS(p->poi - s->ph.poi) >= AVS2_MAX_POC_DISTANCE) {
++            p->refered_by_others = 0;
++            p->refered_by_scene = 0;
++        }
++        if ((p->is_output || p->invisible) && !p->refered_by_others && !p->refered_by_scene)
++            avs2_frame_unref(p);
++    }
++}
++
++static AVS2Frame *avs2_dpb_find_by_doi(AVS2DecContext *s, int32_t doi)
++{
++    int i;
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        AVS2Frame *p = &s->dpb[i];
++        if (p->in_use && p->doi == doi)
++            return p;
++    }
++    return NULL;
++}
++
++static AVS2Frame *avs2_dpb_alloc(AVS2DecContext *s)
++{
++    int i;
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        if (!s->dpb[i].in_use)
++            return &s->dpb[i];
++    }
++    /* Evict oldest already-output frame if DPB is full */
++    AVS2Frame *oldest = NULL;
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        if (s->dpb[i].in_use && (s->dpb[i].is_output || s->dpb[i].invisible)) {
++            if (!oldest || s->dpb[i].poi < oldest->poi)
++                oldest = &s->dpb[i];
++        }
++    }
++    if (oldest) {
++        if (s->scene_ref == oldest)
++            s->scene_ref = NULL;
++        avs2_frame_unref(oldest);
++        return oldest;
++    }
++    return NULL;
++}
++
++static int avs2_dpb_output_next(AVS2DecContext *s, AVFrame *out, int continuous)
++{
++    int i, best = -1;
++    int32_t min_poi = INT_MAX;
++
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        AVS2Frame *p = &s->dpb[i];
++        if (!p->in_use || p->invisible || p->is_output)
++            continue;
++        if (p->poi < min_poi) {
++            min_poi = p->poi;
++            best = i;
++        }
++    }
++
++    if (best < 0)
++        return 0;
++
++    AVS2Frame *p = &s->dpb[best];
++    if (!continuous ||
++        (s->output_poi != AVS2_NO_VAL && (p->poi - s->output_poi <= 1)) ||
++        (s->cur_frame && (p->doi + (int32_t)p->out_delay < s->cur_frame->doi)) ||
++        s->seq.low_delay) {
++        int ret = av_frame_ref(out, p->f);
++        if (ret < 0)
++            return ret;
++        p->is_output = 1;
++        s->output_poi = p->poi;
++        if (!p->refered_by_others && !p->refered_by_scene)
++            avs2_frame_unref(p);
++        return 1;
++    }
++
++    return 0;
++}
++
++static void avs2_dpb_update_refs(AVS2DecContext *s)
++{
++    const AVS2Rps *rps = &s->ph.cur_rps;
++    int i;
++
++    if (!s->cur_frame)
++        return;
++
++    if (s->cur_frame->refered_by_scene)
++        s->scene_ref = s->cur_frame;
++
++    for (i = 0; i < rps->num_to_remove; i++) {
++        int32_t rm_doi = s->cur_frame->doi - rps->remove_pic[i];
++        AVS2Frame *p = avs2_dpb_find_by_doi(s, rm_doi);
++        if (p)
++            p->refered_by_others = 0;
++    }
++}
++
++/* =========================================================================
++ * Decoder Configuration & Pixel Format Negotiation
++ * ========================================================================= */
++static int avs2_configure(AVCodecContext *avctx)
++{
++    AVS2DecContext *s = avctx->priv_data;
++    enum AVPixelFormat pix_fmts[3];
++    int n = 0, ret;
++
++    if (s->configured &&
++        s->configured_width == s->seq.width &&
++        s->configured_height == s->seq.height &&
++        s->configured_bit_depth == s->seq.bit_depth)
++        return 0;
++
++    avctx->width = avctx->coded_width = s->seq.width;
++    avctx->height = avctx->coded_height = s->seq.height;
++    avctx->sw_pix_fmt = (s->seq.bit_depth == 10) ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
++    avctx->profile = s->seq.profile_id;
++    avctx->level = s->seq.level_id;
++
++    if (s->got_color_desc) {
++        if (s->color_primaries < FF_ARRAY_ELEMS(ff_avs2_color_primaries_tab))
++            avctx->color_primaries = ff_avs2_color_primaries_tab[s->color_primaries];
++        if (s->color_trc < FF_ARRAY_ELEMS(ff_avs2_color_transfer_tab))
++            avctx->color_trc       = ff_avs2_color_transfer_tab[s->color_trc];
++        if (s->colorspace < FF_ARRAY_ELEMS(ff_avs2_color_matrix_tab))
++            avctx->colorspace      = ff_avs2_color_matrix_tab[s->colorspace];
++        avctx->color_range     = s->sample_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++    }
++
++#if CONFIG_AVS2_V4L2REQUEST_HWACCEL
++    pix_fmts[n++] = AV_PIX_FMT_DRM_PRIME;
++#endif
++    pix_fmts[n++] = AV_PIX_FMT_NONE;
++
++    ret = ff_get_format(avctx, pix_fmts);
++    if (ret < 0)
++        return ret;
++
++    avctx->pix_fmt = ret;
++    s->configured = 1;
++    s->configured_width = s->seq.width;
++    s->configured_height = s->seq.height;
++    s->configured_bit_depth = s->seq.bit_depth;
++    return 0;
++}
++
++/* =========================================================================
++ * Start-code Scanner & Frame Decode
++ * ========================================================================= */
++static const uint8_t *find_start_code(const uint8_t *p, const uint8_t *end)
++{
++    while (p + 3 < end) {
++        if (p[0] == 0x00 && p[1] == 0x00 && p[2] == 0x01)
++            return p;
++        p++;
++    }
++    return end;
++}
++
++static int avs2_decode_packet(AVCodecContext *avctx, const AVPacket *pkt)
++{
++    AVS2DecContext *s = avctx->priv_data;
++    const uint8_t *p = pkt->data;
++    const uint8_t *end = pkt->data + pkt->size;
++    const uint8_t *nal, *next;
++    int has_pic = 0;
++    int has_slice = 0;
++    int ret = 0, i;
++
++    /* Pass 1: parse all headers (sequence, extension, picture) */
++    nal = find_start_code(p, end);
++    while (nal < end) {
++        uint8_t code = nal[3];
++        next = find_start_code(nal + 4, end);
++
++        if (code == AVS2_SEQ_START_CODE) {
++            ret = parse_sequence_header(s, nal + 4, (int)(next - (nal + 4)));
++            if (ret < 0)
++                return ret;
++        } else if (code == AVS2_EXT_START_CODE) {
++            parse_extension_header(s, nal + 4, (int)(next - (nal + 4)));
++        } else if (code == AVS2_I_PIC_START_CODE || code == AVS2_PB_PIC_START_CODE) {
++            ret = parse_picture_header(s, code, nal + 4, (int)(next - (nal + 4)));
++            if (ret < 0)
++                return ret;
++            has_pic = 1;
++        } else if (code <= AVS2_SLICE_MAX_CODE) {
++            has_slice = 1;
++        }
++
++        nal = next;
++    }
++
++    if (!s->got_seq || !has_pic || !has_slice)
++        return 0;
++
++    ret = avs2_configure(avctx);
++    if (ret < 0)
++        return ret;
++
++    const FFHWAccel *hwaccel = ffhwaccel(avctx->hwaccel);
++    if (!hwaccel) {
++        av_log(avctx, AV_LOG_ERROR, "AVS2 decoder requires a hardware accelerator\n");
++        return AVERROR(ENOSYS);
++    }
++
++    /* Update DOI/POI and clean unused DPB entries */
++    avs2_compute_doi_poi(s);
++    avs2_dpb_cleanup(s);
++
++    AVS2Frame *frm = avs2_dpb_alloc(s);
++    if (!frm)
++        return AVERROR(ENOMEM);
++
++    ret = ff_get_buffer(avctx, frm->f, AV_GET_BUFFER_FLAG_REF);
++    if (ret < 0)
++        return ret;
++
++    if (hwaccel->frame_priv_data_size) {
++        frm->hwaccel_priv_buf = av_buffer_allocz(hwaccel->frame_priv_data_size);
++        if (!frm->hwaccel_priv_buf) {
++            avs2_frame_unref(frm);
++            return AVERROR(ENOMEM);
++        }
++        frm->hwaccel_picture_private = frm->hwaccel_priv_buf->data;
++    }
++
++    frm->in_use = 1;
++    frm->doi = s->ph.doi;
++    frm->poi = s->ph.poi;
++    frm->out_delay = s->ph.picture_output_delay;
++    frm->picture_type = s->ph.picture_type;
++    frm->invisible = (s->ph.picture_type == AVS2_PIC_GB);
++    frm->is_output = 0;
++    frm->refered_by_scene = (s->ph.picture_type == AVS2_PIC_G || s->ph.picture_type == AVS2_PIC_GB);
++    frm->refered_by_others = (s->ph.picture_type != AVS2_PIC_GB && s->ph.cur_rps.refered_by_others);
++
++    /* Mark frame metadata */
++    if (s->got_color_desc) {
++        if (s->color_primaries < FF_ARRAY_ELEMS(ff_avs2_color_primaries_tab))
++            avctx->color_primaries = ff_avs2_color_primaries_tab[s->color_primaries];
++        if (s->color_trc < FF_ARRAY_ELEMS(ff_avs2_color_transfer_tab))
++            avctx->color_trc       = ff_avs2_color_transfer_tab[s->color_trc];
++        if (s->colorspace < FF_ARRAY_ELEMS(ff_avs2_color_matrix_tab))
++            avctx->colorspace      = ff_avs2_color_matrix_tab[s->colorspace];
++        avctx->color_range = s->sample_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++        frm->f->color_primaries = avctx->color_primaries;
++        frm->f->color_trc       = avctx->color_trc;
++        frm->f->colorspace      = avctx->colorspace;
++        frm->f->color_range     = avctx->color_range;
++    }
++    if (s->ph.picture_type == AVS2_PIC_I || s->ph.picture_type == AVS2_PIC_G)
++        frm->f->flags |= AV_FRAME_FLAG_KEY;
++    if (!s->seq.progressive_sequence && !s->ph.progressive_frame) {
++        frm->f->flags |= AV_FRAME_FLAG_INTERLACED;
++        if (s->ph.top_field_first)
++            frm->f->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
++    }
++
++    s->cur_frame = frm;
++
++    /* Resolve reference frames */
++    memset(s->refs, 0, sizeof(s->refs));
++    s->num_of_ref = s->ph.cur_rps.num_of_ref;
++    for (i = 0; i < s->num_of_ref; i++) {
++        int32_t ref_doi = frm->doi - s->ph.cur_rps.ref_pic[i];
++        s->refs[i] = avs2_dpb_find_by_doi(s, ref_doi);
++    }
++
++    s->scene_ref_enable = 0;
++    s->scene_ref_replace_pos = 0;
++    if (frm->picture_type == AVS2_PIC_S && s->scene_ref) {
++        if (s->scene_ref != s->refs[0] || s->num_of_ref > 1) {
++            s->scene_ref_enable = 1;
++            s->scene_ref_replace_pos = 0;
++        }
++    } else if ((frm->picture_type == AVS2_PIC_P || frm->picture_type == AVS2_PIC_F) &&
++               s->ph.background_reference_flag && s->scene_ref && s->num_of_ref > 0) {
++        s->scene_ref_enable = 1;
++        s->scene_ref_replace_pos = s->num_of_ref - 1;
++    }
++
++    /* Submit frame to hwaccel */
++    ret = hwaccel->start_frame(avctx, pkt->buf, pkt->data, pkt->size);
++    if (ret < 0) {
++        avs2_frame_unref(frm);
++        s->cur_frame = NULL;
++        return ret;
++    }
++
++    /* Pass 2: submit all slice NALs (including 4-byte 00 00 01 XX start code) */
++    nal = find_start_code(p, end);
++    while (nal < end) {
++        uint8_t code = nal[3];
++        next = find_start_code(nal + 4, end);
++
++        if (code <= AVS2_SLICE_MAX_CODE) {
++            ret = hwaccel->decode_slice(avctx, nal, (uint32_t)(next - nal));
++            if (ret < 0) {
++                avs2_frame_unref(frm);
++                s->cur_frame = NULL;
++                return ret;
++            }
++        }
++        nal = next;
++    }
++
++    ret = hwaccel->end_frame(avctx);
++    if (ret < 0) {
++        avs2_frame_unref(frm);
++        s->cur_frame = NULL;
++        return ret;
++    }
++
++    avs2_dpb_update_refs(s);
++    return 0;
++}
++
++static int avs2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    AVS2DecContext *s = avctx->priv_data;
++    int ret;
++
++    while (1) {
++        /* First check if a reordered frame is ready for output */
++        ret = avs2_dpb_output_next(s, frame, !s->draining);
++        if (ret < 0)
++            return ret;
++        if (ret > 0)
++            return 0;
++
++        if (s->draining)
++            return AVERROR_EOF;
++
++        av_packet_unref(s->pkt);
++        ret = ff_decode_get_packet(avctx, s->pkt);
++        if (ret == AVERROR_EOF) {
++            s->draining = 1;
++            continue;
++        }
++        if (ret < 0)
++            return ret;
++
++        ret = avs2_decode_packet(avctx, s->pkt);
++        av_packet_unref(s->pkt);
++        if (ret < 0)
++            return ret;
++    }
++}
++
++static av_cold void avs2_decode_flush(AVCodecContext *avctx)
++{
++    AVS2DecContext *s = avctx->priv_data;
++    int i;
++
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++)
++        avs2_frame_unref(&s->dpb[i]);
++
++    s->cur_frame = NULL;
++    s->scene_ref = NULL;
++    memset(s->refs, 0, sizeof(s->refs));
++    s->num_of_ref = 0;
++    s->prev_doi = AVS2_NO_VAL;
++    s->output_poi = AVS2_NO_VAL;
++    s->tr_wrap_cnt = 0;
++    s->draining = 0;
++}
++
++static av_cold int avs2_decode_init(AVCodecContext *avctx)
++{
++    AVS2DecContext *s = avctx->priv_data;
++    int i;
++
++    s->avctx = avctx;
++    s->prev_doi = AVS2_NO_VAL;
++    s->output_poi = AVS2_NO_VAL;
++
++    s->pkt = av_packet_alloc();
++    if (!s->pkt)
++        return AVERROR(ENOMEM);
++
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        s->dpb[i].f = av_frame_alloc();
++        if (!s->dpb[i].f)
++            return AVERROR(ENOMEM);
++        s->dpb[i].doi = AVS2_NO_VAL;
++        s->dpb[i].poi = AVS2_NO_VAL;
++    }
++
++    if (avctx->extradata && avctx->extradata_size > 4) {
++        const uint8_t *p = avctx->extradata;
++        const uint8_t *end = p + avctx->extradata_size;
++        const uint8_t *nal = find_start_code(p, end);
++        while (nal < end) {
++            uint8_t code = nal[3];
++            const uint8_t *next = find_start_code(nal + 4, end);
++            if (code == AVS2_SEQ_START_CODE)
++                parse_sequence_header(s, nal + 4, (int)(next - (nal + 4)));
++            else if (code == AVS2_EXT_START_CODE)
++                parse_extension_header(s, nal + 4, (int)(next - (nal + 4)));
++            nal = next;
++        }
++    }
++
++    return 0;
++}
++
++static av_cold int avs2_decode_free(AVCodecContext *avctx)
++{
++    AVS2DecContext *s = avctx->priv_data;
++    int i;
++
++    for (i = 0; i < AVS2_MAX_DPB_SIZE; i++) {
++        if (s->dpb[i].f) {
++            avs2_frame_unref(&s->dpb[i]);
++            av_frame_free(&s->dpb[i].f);
++        }
++    }
++    av_packet_free(&s->pkt);
++    return 0;
++}
++
++const FFCodec ff_avs2_decoder = {
++    .p.name           = "avs2",
++    CODEC_LONG_NAME("AVS2-P2/IEEE1857.4 (HWAccel)"),
++    .p.type           = AVMEDIA_TYPE_VIDEO,
++    .p.id             = AV_CODEC_ID_AVS2,
++    .priv_data_size   = sizeof(AVS2DecContext),
++    .init             = avs2_decode_init,
++    .close            = avs2_decode_free,
++    FF_CODEC_RECEIVE_FRAME_CB(avs2_receive_frame),
++    .flush            = avs2_decode_flush,
++    .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
++    .caps_internal    = FF_CODEC_CAP_INIT_CLEANUP,
++    .hw_configs       = (const AVCodecHWConfigInternal *const []) {
++#if CONFIG_AVS2_V4L2REQUEST_HWACCEL
++        HWACCEL_V4L2REQUEST(avs2),
++#endif
++        NULL
++    },
++};
+--- /dev/null
++++ b/libavcodec/v4l2_request_avs2.c
+@@ -0,0 +1,260 @@
++/*
++ * V4L2 Request API AVS2 stateless hardware decoder
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <string.h>
++
++#include "avs2dec.h"
++#include "hwaccel_internal.h"
++#include "hwconfig.h"
++#include "v4l2_request.h"
++
++/* Fallback uAPI definitions when toolchain linux-headers predate AVS2 uAPI */
++#ifndef V4L2_PIX_FMT_AVS2_FRAME
++#define V4L2_PIX_FMT_AVS2_FRAME v4l2_fourcc('A', 'V', 'S', '2')
++#endif
++
++#ifndef V4L2_CID_STATELESS_AVS2_FRAME
++#define V4L2_CID_STATELESS_AVS2_FRAME	(V4L2_CID_CODEC_STATELESS_BASE + 600)
++
++#define V4L2_AVS2_MAX_REF_PICS		8
++
++#define V4L2_AVS2_SEQ_FLAG_PROGRESSIVE			(1U << 0)
++#define V4L2_AVS2_SEQ_FLAG_FIELD_CODED			(1U << 1)
++#define V4L2_AVS2_SEQ_FLAG_MULTI_HYPOTHESIS_SKIP	(1U << 2)
++#define V4L2_AVS2_SEQ_FLAG_DUAL_HYPOTHESIS_PRED		(1U << 3)
++#define V4L2_AVS2_SEQ_FLAG_WEIGHTED_SKIP		(1U << 4)
++#define V4L2_AVS2_SEQ_FLAG_AMP				(1U << 5)
++#define V4L2_AVS2_SEQ_FLAG_NSQT				(1U << 6)
++#define V4L2_AVS2_SEQ_FLAG_NSIP				(1U << 7)
++#define V4L2_AVS2_SEQ_FLAG_SECONDARY_TRANSFORM		(1U << 8)
++#define V4L2_AVS2_SEQ_FLAG_SAO				(1U << 9)
++#define V4L2_AVS2_SEQ_FLAG_ALF				(1U << 10)
++#define V4L2_AVS2_SEQ_FLAG_PMVR				(1U << 11)
++#define V4L2_AVS2_SEQ_FLAG_CROSS_SLICE_LOOPFILTER	(1U << 12)
++
++#define V4L2_AVS2_PIC_FLAG_SCENE_REFERENCE		(1U << 0)
++#define V4L2_AVS2_PIC_FLAG_BOTTOM_FIELD			(1U << 1)
++#define V4L2_AVS2_PIC_FLAG_FIXED_QP			(1U << 2)
++#define V4L2_AVS2_PIC_FLAG_LOOP_FILTER_DISABLE		(1U << 3)
++
++struct v4l2_ctrl_avs2_frame {
++    __u16 pic_width_in_luma_samples;
++    __u16 pic_height_in_luma_samples;
++    __u8  chroma_format_idc;
++    __u8  bit_depth_luma_minus8;
++    __u8  bit_depth_chroma_minus8;
++    __u8  lcu_size;
++    __u32 seq_flags;
++
++    __u8  picture_type;
++    __u8  picture_qp;
++    __s8  alpha_c_offset;
++    __s8  beta_offset;
++    __u32 pic_flags;
++    __s32 cur_poc;
++
++    __u8  ref_pic_num;
++    __u8  scene_ref_enable;
++    __u8  scene_ref_replace_pos;
++    __u8  reserved0;
++    __s32 ref_poc_list[V4L2_AVS2_MAX_REF_PICS];
++    __u64 ref_timestamps[V4L2_AVS2_MAX_REF_PICS];
++    __s32 scene_ref_poc;
++    __u32 reserved1;
++    __u64 scene_ref_timestamp;
++
++    __u8  pic_weight_quant_enable_flag;
++    __s8  chroma_quant_param_delta_cb;
++    __s8  chroma_quant_param_delta_cr;
++    __u8  reserved2;
++    __u8  wq_matrix_4x4[16];
++    __u8  wq_matrix_8x8[64];
++
++    __u8  enable_pic_alf_y;
++    __u8  enable_pic_alf_cb;
++    __u8  enable_pic_alf_cr;
++    __u8  alf_filter_num_minus1;
++    __u8  alf_coeff_idx_tab[16];
++    __s8  alf_coeff_y[16][9];
++    __s8  alf_coeff_cb[9];
++    __s8  alf_coeff_cr[9];
++    __u8  reserved3[2];
++};
++#endif
++
++typedef struct V4L2RequestControlsAVS2 {
++    V4L2RequestPictureContext pic;
++    struct v4l2_ctrl_avs2_frame frame;
++} V4L2RequestControlsAVS2;
++
++static void fill_avs2_seq_fields(struct v4l2_ctrl_avs2_frame *dst, const AVS2SeqHeader *seq)
++{
++    dst->pic_width_in_luma_samples  = seq->width;
++    dst->pic_height_in_luma_samples = seq->height;
++    dst->chroma_format_idc          = seq->chroma_format;
++    dst->bit_depth_luma_minus8      = seq->bit_depth - 8;
++    dst->bit_depth_chroma_minus8    = seq->bit_depth - 8;
++    dst->lcu_size                   = seq->lcu_size;
++
++    dst->seq_flags = 0;
++    if (seq->progressive_sequence)      dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_PROGRESSIVE;
++    if (seq->field_coded_sequence)      dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_FIELD_CODED;
++    if (seq->enable_mhp_skip)           dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_MULTI_HYPOTHESIS_SKIP;
++    if (seq->enable_dhp)                dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_DUAL_HYPOTHESIS_PRED;
++    if (seq->enable_wsm)                dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_WEIGHTED_SKIP;
++    if (seq->enable_amp)                dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_AMP;
++    if (seq->enable_nsqt)               dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_NSQT;
++    if (seq->enable_nsip)               dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_NSIP;
++    if (seq->enable_2nd_transform)      dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_SECONDARY_TRANSFORM;
++    if (seq->enable_sao)                dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_SAO;
++    if (seq->enable_alf)                dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_ALF;
++    if (seq->enable_pmvr)               dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_PMVR;
++    if (seq->enable_clf)                dst->seq_flags |= V4L2_AVS2_SEQ_FLAG_CROSS_SLICE_LOOPFILTER;
++}
++
++static int v4l2_request_avs2_start_frame(AVCodecContext *avctx,
++                                         av_unused const AVBufferRef *buffer_ref,
++                                         av_unused const uint8_t *buffer,
++                                         av_unused uint32_t size)
++{
++    const AVS2DecContext *s = avctx->priv_data;
++    V4L2RequestControlsAVS2 *controls = s->cur_frame->hwaccel_picture_private;
++    struct v4l2_ctrl_avs2_frame *dst = &controls->frame;
++    const AVS2PicHeader *ph = &s->ph;
++    int ret, i;
++
++    ret = ff_v4l2_request_start_frame(avctx, &controls->pic, s->cur_frame->f);
++    if (ret < 0)
++        return ret;
++
++    memset(dst, 0, sizeof(*dst));
++    fill_avs2_seq_fields(dst, &s->seq);
++
++    dst->picture_type   = ph->picture_type;
++    dst->picture_qp     = ph->picture_qp;
++    dst->alpha_c_offset = ph->alpha_c_offset;
++    dst->beta_offset    = ph->beta_offset;
++    dst->cur_poc        = s->cur_frame->poi;
++
++    if (ph->background_reference_flag)
++        dst->pic_flags |= V4L2_AVS2_PIC_FLAG_SCENE_REFERENCE;
++    if (s->seq.field_coded_sequence && !ph->is_top_field)
++        dst->pic_flags |= V4L2_AVS2_PIC_FLAG_BOTTOM_FIELD;
++    if (ph->fixed_picture_qp)
++        dst->pic_flags |= V4L2_AVS2_PIC_FLAG_FIXED_QP;
++    if (!ph->enable_loop_filter)
++        dst->pic_flags |= V4L2_AVS2_PIC_FLAG_LOOP_FILTER_DISABLE;
++
++    dst->ref_pic_num = s->num_of_ref;
++    for (i = 0; i < s->num_of_ref && i < V4L2_AVS2_MAX_REF_PICS; i++) {
++        if (s->refs[i]) {
++            dst->ref_poc_list[i]   = s->refs[i]->poi;
++            dst->ref_timestamps[i] = ff_v4l2_request_get_capture_timestamp(s->refs[i]->f);
++        }
++    }
++
++    dst->scene_ref_enable      = s->scene_ref_enable;
++    dst->scene_ref_replace_pos = s->scene_ref_replace_pos;
++    if (s->scene_ref) {
++        dst->scene_ref_poc       = s->scene_ref->poi;
++        dst->scene_ref_timestamp = ff_v4l2_request_get_capture_timestamp(s->scene_ref->f);
++    }
++
++    dst->pic_weight_quant_enable_flag = ph->enable_pic_weight_quant;
++    dst->chroma_quant_param_delta_cb  = ph->chroma_quant_param_delta_cb;
++    dst->chroma_quant_param_delta_cr  = ph->chroma_quant_param_delta_cr;
++    memcpy(dst->wq_matrix_4x4, ph->wq_matrix_4x4, sizeof(dst->wq_matrix_4x4));
++    memcpy(dst->wq_matrix_8x8, ph->wq_matrix_8x8, sizeof(dst->wq_matrix_8x8));
++
++    dst->enable_pic_alf_y  = ph->enable_pic_alf_y;
++    dst->enable_pic_alf_cb = ph->enable_pic_alf_cb;
++    dst->enable_pic_alf_cr = ph->enable_pic_alf_cr;
++    dst->alf_filter_num_minus1 = ph->alf_filter_num > 0 ? (ph->alf_filter_num - 1) : 0;
++    memcpy(dst->alf_coeff_idx_tab, ph->alf_coeff_idx_tab, sizeof(dst->alf_coeff_idx_tab));
++    memcpy(dst->alf_coeff_y, ph->alf_coeff_y, sizeof(dst->alf_coeff_y));
++    memcpy(dst->alf_coeff_cb, ph->alf_coeff_cb, sizeof(dst->alf_coeff_cb));
++    memcpy(dst->alf_coeff_cr, ph->alf_coeff_cr, sizeof(dst->alf_coeff_cr));
++
++    return 0;
++}
++
++static int v4l2_request_avs2_decode_slice(AVCodecContext *avctx,
++                                          const uint8_t *buffer, uint32_t size)
++{
++    const AVS2DecContext *s = avctx->priv_data;
++    V4L2RequestControlsAVS2 *controls = s->cur_frame->hwaccel_picture_private;
++
++    return ff_v4l2_request_append_output(avctx, &controls->pic, buffer, size);
++}
++
++static int v4l2_request_avs2_end_frame(AVCodecContext *avctx)
++{
++    const AVS2DecContext *s = avctx->priv_data;
++    V4L2RequestControlsAVS2 *controls = s->cur_frame->hwaccel_picture_private;
++    struct v4l2_ext_control control[] = {
++        {
++            .id   = V4L2_CID_STATELESS_AVS2_FRAME,
++            .ptr  = &controls->frame,
++            .size = sizeof(controls->frame),
++        },
++    };
++
++    return ff_v4l2_request_decode_frame(avctx, &controls->pic,
++                                        control, FF_ARRAY_ELEMS(control));
++}
++
++static int v4l2_request_avs2_init(AVCodecContext *avctx)
++{
++    const AVS2DecContext *s = avctx->priv_data;
++    struct v4l2_ctrl_avs2_frame frame;
++    struct v4l2_ext_control control[] = {
++        {
++            .id   = V4L2_CID_STATELESS_AVS2_FRAME,
++            .ptr  = &frame,
++            .size = sizeof(frame),
++        },
++    };
++
++    memset(&frame, 0, sizeof(frame));
++    if (s && s->got_seq)
++        fill_avs2_seq_fields(&frame, &s->seq);
++
++    return ff_v4l2_request_init(avctx, control, FF_ARRAY_ELEMS(control), NULL);
++}
++
++static int v4l2_request_avs2_frame_params(AVCodecContext *avctx,
++                                          AVBufferRef *hw_frames_ctx)
++{
++    const AVS2DecContext *s = avctx->priv_data;
++    uint8_t bit_depth = (s && s->got_seq) ? s->seq.bit_depth : 8;
++
++    return ff_v4l2_request_frame_params(avctx, hw_frames_ctx,
++                                        V4L2_PIX_FMT_AVS2_FRAME, bit_depth);
++}
++
++const FFHWAccel ff_avs2_v4l2request_hwaccel = {
++    .p.name               = "avs2_v4l2request",
++    .p.type               = AVMEDIA_TYPE_VIDEO,
++    .p.id                 = AV_CODEC_ID_AVS2,
++    .p.pix_fmt            = AV_PIX_FMT_DRM_PRIME,
++    .start_frame          = v4l2_request_avs2_start_frame,
++    .decode_slice         = v4l2_request_avs2_decode_slice,
++    .end_frame            = v4l2_request_avs2_end_frame,
++    .flush                = ff_v4l2_request_flush,
++    .frame_priv_data_size = sizeof(V4L2RequestControlsAVS2),
++    .init                 = v4l2_request_avs2_init,
++    .uninit               = ff_v4l2_request_uninit,
++    .priv_data_size       = sizeof(V4L2RequestContext),
++    .frame_params         = v4l2_request_avs2_frame_params,
++    .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,
++};

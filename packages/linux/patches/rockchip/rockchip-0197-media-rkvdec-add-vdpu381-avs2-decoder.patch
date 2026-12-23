@@ -1,0 +1,577 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] media: rkvdec: add VDPU381 AVS2 stateless hardware decoder for RK3588
+
+Implement V4L2 stateless AVS2-P2 (8-bit NV12 and 10-bit NV15) hardware decoding
+on Rockchip RK3588 RKVDEC2 (VDPU381), matching Rockchip MPP hal_avs2d_rkv.c
+register layout and SHPH/scaling-list DMA tables.
+
+--- a/drivers/media/platform/rockchip/rkvdec/Makefile
++++ b/drivers/media/platform/rockchip/rkvdec/Makefile
+@@ -10,6 +10,7 @@
+ 		   rkvdec-rcb.o \
+ 		   rkvdec-vdpu381-h264.o \
+ 		   rkvdec-vdpu381-hevc.o \
++		   rkvdec-vdpu381-avs2.o \
+ 		   rkvdec-vdpu381-vp9.o \
+ 		   rkvdec-vdpu383-h264.o \
+ 		   rkvdec-vdpu383-hevc.o \
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.h
+@@ -185,6 +185,7 @@
+ /* VDPU381 ops */
+ extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_h264_fmt_ops;
+ extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_hevc_fmt_ops;
++extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_avs2_fmt_ops;
+ extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_vp9_fmt_ops;
+ 
+ /* VDPU383 ops */
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-regs.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-regs.h
+@@ -390,6 +390,29 @@
+ 
+ } __packed;
+ 
++/* base: OFFSET_CODEC_PARAMS_REGS */
++struct rkvdec_vdpu381_regs_avs2_params {
++	u32 reg064_reserved;
++	u32 reg065_cur_top_poc;
++	u32 reg066_cur_bot_poc;
++	u32 reg067_098_ref_poc[32];
++	u32 reg099_ref_info_low;
++	u32 reg100_ref_info_high;
++	u32 reserved_101_104[4];
++	struct {
++		u32 avs2_head_len	: 4;
++		u32 reserved		: 28;
++	} reg105_head_len;
++	u32 reserved_106_111[6];
++	struct {
++		u32 avs2_ref_error_field	: 1;
++		u32 avs2_ref_error_topfield	: 1;
++		u32 ref_error_topfield_used	: 1;
++		u32 ref_error_botfield_used	: 1;
++		u32 reserved			: 28;
++	} reg112_error_ref_info;
++} __packed;
++
+ /* base: OFFSET_CODEC_PARAMS_REGS */
+ struct rkvdec_vdpu381_regs_vp9_params {
+ 	struct rkvdec_vdpu381_vp9_set reg064; // 0x0100
+@@ -673,6 +696,14 @@
+ 	struct rkvdec_vdpu381_regs_h26x_highpoc		hevc_highpoc;
+ } __packed;
+ 
++struct rkvdec_vdpu381_regs_avs2 {
++	struct rkvdec_vdpu381_regs_common		common;
++	struct rkvdec_vdpu381_regs_avs2_params		avs2_param;
++	struct rkvdec_vdpu381_regs_common_addr		common_addr;
++	struct rkvdec_vdpu381_regs_h26x_addr		avs2_addr;
++	struct rkvdec_vdpu381_regs_h26x_highpoc		avs2_highpoc;
++} __packed;
++
+ struct rkvdec_vdpu381_regs_vp9 {
+ 	struct rkvdec_vdpu381_regs_common 		common;
+ 	struct rkvdec_vdpu381_regs_vp9_params		vp9_param;
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -543,6 +543,17 @@
+ 	.num_ctrls = ARRAY_SIZE(vdpu381_vp9_ctrl_descs),
+ };
+ 
++static const struct rkvdec_ctrl_desc vdpu381_avs2_ctrl_descs[] = {
++	{
++		.cfg.id = V4L2_CID_STATELESS_AVS2_FRAME,
++	},
++};
++
++static const struct rkvdec_ctrls vdpu381_avs2_ctrls = {
++	.ctrls = vdpu381_avs2_ctrl_descs,
++	.num_ctrls = ARRAY_SIZE(vdpu381_avs2_ctrl_descs),
++};
++
+ static const struct rkvdec_decoded_fmt_desc rkvdec_vp9_decoded_fmts[] = {
+ 	{
+ 		.fourcc = V4L2_PIX_FMT_NV12,
+@@ -728,6 +739,22 @@
+ 		.decoded_fmts = vdpu3xx_vp9_decoded_fmts,
+ 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
+ 	},
++	{
++		.fourcc = V4L2_PIX_FMT_AVS2_FRAME,
++		.frmsize = {
++			.min_width = 64,
++			.max_width = 8192,
++			.step_width = 64,
++			.min_height = 64,
++			.max_height = 4352,
++			.step_height = 16,
++		},
++		.ctrls = &vdpu381_avs2_ctrls,
++		.ops = &rkvdec_vdpu381_avs2_fmt_ops,
++		.num_decoded_fmts = ARRAY_SIZE(rkvdec_hevc_decoded_fmts),
++		.decoded_fmts = rkvdec_hevc_decoded_fmts,
++		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
++	},
+ };
+ 
+ static const struct rkvdec_coded_fmt_desc vdpu383_coded_fmts[] = {
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-avs2.c
+@@ -0,0 +1,457 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Rockchip VDPU381 (RK3588) AVS2 stateless video decoder backend
++ */
++
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <media/v4l2-mem2mem.h>
++
++#include "rkvdec.h"
++#include "rkvdec-rcb.h"
++#include "rkvdec-vdpu381-regs.h"
++
++#define AVS2_SHPH_SIZE		176	/* 1408 bits = 11 x 128-bit words */
++#define AVS2_SCALIST_SIZE	208	/* 80 + 128 bytes */
++#define RKVDEC_AVS2_MAX_DEPTH	2
++
++struct rkvdec_avs2_priv_tbl {
++	u8 shph[256];
++	u8 scalist[256];
++};
++
++struct rkvdec_avs2_ctx {
++	struct rkvdec_aux_buf priv_tbl;
++	struct rkvdec_vdpu381_regs_avs2 regs;
++};
++
++struct rkvdec_avs2_run {
++	struct rkvdec_run base;
++	const struct v4l2_ctrl_avs2_frame *frame;
++};
++
++struct avs2_bitput {
++	u64 *buf;
++	u32 buflen;	/* in u64 words */
++	u32 index;
++	u32 bitpos;
++	u64 bvalue;
++};
++
++static void avs2_bitput_init(struct avs2_bitput *bp, u64 *buf, u32 words)
++{
++	bp->buf = buf;
++	bp->buflen = words;
++	bp->index = 0;
++	bp->bitpos = 0;
++	bp->bvalue = 0;
++}
++
++static void avs2_put_bits(struct avs2_bitput *bp, u64 val, u32 nbits)
++{
++	u32 hbits;
++
++	if (!nbits || bp->index >= bp->buflen)
++		return;
++
++	hbits = 64 - nbits;
++	val = (val << hbits) >> hbits;
++	bp->bvalue |= val << bp->bitpos;
++	if (bp->bitpos + nbits >= 64) {
++		bp->buf[bp->index] = cpu_to_le64(bp->bvalue);
++		bp->bvalue = (bp->bitpos == 0) ? 0 : (val >> (64 - bp->bitpos));
++		bp->index++;
++	}
++
++	if (bp->index >= bp->buflen)
++		return;
++
++	bp->buf[bp->index] = cpu_to_le64(bp->bvalue);
++	bp->bitpos = (bp->bitpos + nbits) & 63;
++}
++
++static void avs2_put_align128(struct avs2_bitput *bp)
++{
++	u32 total_bits = bp->index * 64 + bp->bitpos;
++	u32 rem = total_bits & 127;
++	u32 pad = rem ? (128 - rem) : 0;
++
++	while (pad > 0) {
++		u32 step = min_t(u32, pad, 32);
++
++		avs2_put_bits(bp, 0, step);
++		pad -= step;
++	}
++}
++
++static void assemble_hw_shph(struct rkvdec_avs2_ctx *avs2_ctx,
++			     const struct v4l2_ctrl_avs2_frame *f)
++{
++	struct rkvdec_avs2_priv_tbl *tbl = avs2_ctx->priv_tbl.cpu;
++	struct avs2_bitput bp;
++	u32 i, j;
++
++	memset(tbl->shph, 0, sizeof(tbl->shph));
++	avs2_bitput_init(&bp, (u64 *)tbl->shph, AVS2_SHPH_SIZE / 8);
++
++	/* Sequence header */
++	avs2_put_bits(&bp, f->chroma_format_idc, 2);
++	avs2_put_bits(&bp, f->pic_width_in_luma_samples, 16);
++	avs2_put_bits(&bp, f->pic_height_in_luma_samples, 16);
++	avs2_put_bits(&bp, f->bit_depth_luma_minus8, 3);
++	avs2_put_bits(&bp, f->bit_depth_chroma_minus8, 3);
++	avs2_put_bits(&bp, f->lcu_size, 3);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_PROGRESSIVE), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_FIELD_CODED), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_MULTI_HYPOTHESIS_SKIP), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_DUAL_HYPOTHESIS_PRED), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_WEIGHTED_SKIP), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_AMP), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_NSQT), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_NSIP), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_SECONDARY_TRANSFORM), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_SAO), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_ALF), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_PMVR), 1);
++	avs2_put_bits(&bp, !!(f->seq_flags & V4L2_AVS2_SEQ_FLAG_CROSS_SLICE_LOOPFILTER), 1);
++
++	/* Picture header */
++	avs2_put_bits(&bp, f->picture_type, 3);
++	avs2_put_bits(&bp, min_t(u32, f->ref_pic_num, V4L2_AVS2_MAX_REF_PICS), 3);
++	avs2_put_bits(&bp, !!(f->pic_flags & V4L2_AVS2_PIC_FLAG_SCENE_REFERENCE), 1);
++	avs2_put_bits(&bp, !!(f->pic_flags & V4L2_AVS2_PIC_FLAG_BOTTOM_FIELD), 1);
++	avs2_put_bits(&bp, !!(f->pic_flags & V4L2_AVS2_PIC_FLAG_FIXED_QP), 1);
++	avs2_put_bits(&bp, f->picture_qp, 7);
++	avs2_put_bits(&bp, !!(f->pic_flags & V4L2_AVS2_PIC_FLAG_LOOP_FILTER_DISABLE), 1);
++	avs2_put_bits(&bp, (u32)(s32)f->alpha_c_offset, 5);
++	avs2_put_bits(&bp, (u32)(s32)f->beta_offset, 5);
++
++	/* Weight quant params */
++	avs2_put_bits(&bp, (u32)(s32)f->chroma_quant_param_delta_cb, 6);
++	avs2_put_bits(&bp, (u32)(s32)f->chroma_quant_param_delta_cr, 6);
++	avs2_put_bits(&bp, !!f->pic_weight_quant_enable_flag, 1);
++
++	/* ALF params */
++	avs2_put_bits(&bp, !!f->enable_pic_alf_y, 1);
++	avs2_put_bits(&bp, !!f->enable_pic_alf_cb, 1);
++	avs2_put_bits(&bp, !!f->enable_pic_alf_cr, 1);
++
++	if (f->enable_pic_alf_y) {
++		u32 filter_num = min_t(u32, f->alf_filter_num_minus1 + 1, 16);
++
++		avs2_put_bits(&bp, filter_num - 1, 4);
++		for (i = 0; i < 16; i++)
++			avs2_put_bits(&bp, f->alf_coeff_idx_tab[i], 4);
++		for (i = 0; i < filter_num; i++) {
++			for (j = 0; j < 9; j++)
++				avs2_put_bits(&bp, (u32)(s32)f->alf_coeff_y[i][j], 7);
++		}
++	}
++
++	if (f->enable_pic_alf_cb) {
++		for (j = 0; j < 9; j++)
++			avs2_put_bits(&bp, (u32)(s32)f->alf_coeff_cb[j], 7);
++	}
++
++	if (f->enable_pic_alf_cr) {
++		for (j = 0; j < 9; j++)
++			avs2_put_bits(&bp, (u32)(s32)f->alf_coeff_cr[j], 7);
++	}
++
++	avs2_put_align128(&bp);
++}
++
++static void assemble_hw_scalist(struct rkvdec_avs2_ctx *avs2_ctx,
++				const struct v4l2_ctrl_avs2_frame *f)
++{
++	struct rkvdec_avs2_priv_tbl *tbl = avs2_ctx->priv_tbl.cpu;
++	struct avs2_bitput bp;
++	u32 i, j;
++
++	if (!f->pic_weight_quant_enable_flag)
++		return;
++
++	memset(tbl->scalist, 0, sizeof(tbl->scalist));
++	avs2_bitput_init(&bp, (u64 *)tbl->scalist, AVS2_SCALIST_SIZE / 8);
++
++	for (i = 0; i < 4; i++)
++		for (j = 0; j < 4; j++)
++			avs2_put_bits(&bp, f->wq_matrix_4x4[j * 4 + i], 8);
++
++	for (i = 0; i < 8; i++)
++		for (j = 0; j < 8; j++)
++			avs2_put_bits(&bp, f->wq_matrix_8x8[j * 8 + i], 8);
++}
++
++static struct vb2_buffer *get_ref_buf_by_ts(struct rkvdec_ctx *ctx,
++					    struct rkvdec_avs2_run *run,
++					    u64 ts)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_queue *cap_q = &m2m_ctx->cap_q_ctx.q;
++	struct vb2_buffer *buf = vb2_find_buffer(cap_q, ts);
++
++	if (!buf)
++		buf = &run->base.bufs.dst->vb2_buf;
++	return buf;
++}
++
++static void rkvdec_avs2_write_regs(struct rkvdec_ctx *ctx)
++{
++	struct rkvdec_dev *rkvdec = ctx->dev;
++	struct rkvdec_avs2_ctx *avs2_ctx = ctx->priv;
++
++	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_COMMON_REGS,
++			   &avs2_ctx->regs.common,
++			   sizeof(avs2_ctx->regs.common));
++	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_CODEC_PARAMS_REGS,
++			   &avs2_ctx->regs.avs2_param,
++			   sizeof(avs2_ctx->regs.avs2_param));
++	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_COMMON_ADDR_REGS,
++			   &avs2_ctx->regs.common_addr,
++			   sizeof(avs2_ctx->regs.common_addr));
++	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_CODEC_ADDR_REGS,
++			   &avs2_ctx->regs.avs2_addr,
++			   sizeof(avs2_ctx->regs.avs2_addr));
++	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_POC_HIGHBIT_REGS,
++			   &avs2_ctx->regs.avs2_highpoc,
++			   sizeof(avs2_ctx->regs.avs2_highpoc));
++}
++
++static void config_registers(struct rkvdec_ctx *ctx,
++			     struct rkvdec_avs2_run *run)
++{
++	const struct v4l2_ctrl_avs2_frame *f = run->frame;
++	struct rkvdec_avs2_ctx *avs2_ctx = ctx->priv;
++	struct rkvdec_vdpu381_regs_avs2 *regs = &avs2_ctx->regs;
++	const struct v4l2_pix_format_mplane *dst_fmt = &ctx->decoded_fmt.fmt.pix_mp;
++	struct vb2_v4l2_buffer *src_buf = run->base.bufs.src;
++	struct vb2_v4l2_buffer *dst_buf = run->base.bufs.dst;
++	dma_addr_t priv_dma = avs2_ctx->priv_tbl.dma;
++	dma_addr_t rlc_addr, dst_addr, err_ref_addr = 0;
++	u32 hor_virstride, ver_virstride, y_virstride;
++	u32 pixels, payload, max_size, ref_num, i;
++	u64 ref_flag = 0;
++
++	memset(regs, 0, sizeof(*regs));
++
++	regs->common.reg009_dec_mode.dec_mode = VDPU381_MODE_AVS2;
++	regs->common.reg011_important_en.buf_empty_en = 1;
++	regs->common.reg011_important_en.dec_clkgate_e = 1;
++	regs->common.reg011_important_en.dec_timeout_e = 1;
++	regs->common.reg011_important_en.pix_range_det_e = 1;
++	regs->common.reg012_secondary_en.scanlist_addr_valid_en = 1;
++	regs->common.reg013_en_mode_set.cur_pic_is_idr =
++		(f->picture_type == V4L2_AVS2_PIC_TYPE_I ||
++		 f->picture_type == V4L2_AVS2_PIC_TYPE_G ||
++		 f->picture_type == V4L2_AVS2_PIC_TYPE_GB);
++	regs->common.reg013_en_mode_set.req_timeout_rst_sel = 1;
++
++	payload = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
++	max_size = vb2_plane_size(&src_buf->vb2_buf, 0);
++	regs->common.reg016_stream_len = min_t(u32, ALIGN(payload, 16) + 64, max_size);
++
++	hor_virstride = dst_fmt->plane_fmt[0].bytesperline;
++	ver_virstride = dst_fmt->height;
++	y_virstride = hor_virstride * ver_virstride;
++	regs->common.reg018_y_hor_stride.y_hor_virstride = hor_virstride / 16;
++	regs->common.reg019_uv_hor_stride.uv_hor_virstride = hor_virstride / 16;
++	regs->common.reg020_y_stride.y_virstride = y_virstride / 16;
++
++	regs->common.reg026_block_gating_en.inter_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.filterd_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.strmd_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.mcp_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.busifd_auto_gating_e = 0;
++	regs->common.reg026_block_gating_en.dec_ctrl_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.intra_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.mc_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.transd_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.sram_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.cru_auto_gating_e = 1;
++	regs->common.reg026_block_gating_en.reg_cfg_gating_en = 1;
++
++	pixels = dst_fmt->height * dst_fmt->width;
++	if (pixels < RKVDEC_1080P_PIXELS)
++		regs->common.reg032_timeout_threshold = RKVDEC_TIMEOUT_1080p;
++	else if (pixels < RKVDEC_4K_PIXELS)
++		regs->common.reg032_timeout_threshold = RKVDEC_TIMEOUT_4K;
++	else if (pixels < RKVDEC_8K_PIXELS)
++		regs->common.reg032_timeout_threshold = RKVDEC_TIMEOUT_8K;
++	else
++		regs->common.reg032_timeout_threshold = RKVDEC_TIMEOUT_MAX;
++
++	/* Current frame */
++	regs->avs2_param.reg065_cur_top_poc = (u32)f->cur_poc;
++	regs->avs2_param.reg066_cur_bot_poc = 0;
++	regs->avs2_param.reg105_head_len.avs2_head_len = (AVS2_SHPH_SIZE / 16) - 1;
++
++	dst_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
++	regs->common_addr.decout_base = dst_addr;
++	regs->common_addr.colmv_cur_base = dst_addr + ctx->colmv_offset;
++
++	/* Reference frames */
++	ref_num = min_t(u32, f->ref_pic_num, V4L2_AVS2_MAX_REF_PICS);
++	for (i = 0; i < ref_num; i++) {
++		struct vb2_buffer *vb = get_ref_buf_by_ts(ctx, run, f->ref_timestamps[i]);
++		dma_addr_t buf_dma = vb2_dma_contig_plane_dma_addr(vb, 0);
++		u32 frm_flag = BIT(3);
++
++		if (f->pic_flags & V4L2_AVS2_PIC_FLAG_BOTTOM_FIELD)
++			frm_flag |= BIT(2);
++		if (f->seq_flags & V4L2_AVS2_SEQ_FLAG_FIELD_CODED)
++			frm_flag |= BIT(0);
++
++		ref_flag |= (u64)frm_flag << (i * 8);
++		regs->avs2_addr.reg164_180_ref_base[i] = buf_dma;
++		regs->avs2_addr.reg182_198_colmv_base[i] = buf_dma + ctx->colmv_offset;
++		regs->avs2_param.reg067_098_ref_poc[i] = (u32)f->ref_poc_list[i];
++		if (!err_ref_addr)
++			err_ref_addr = buf_dma;
++	}
++
++	if (f->scene_ref_enable && f->scene_ref_replace_pos < V4L2_AVS2_MAX_REF_PICS) {
++		u32 pos = f->scene_ref_replace_pos;
++		struct vb2_buffer *vb = get_ref_buf_by_ts(ctx, run, f->scene_ref_timestamp);
++		dma_addr_t buf_dma = vb2_dma_contig_plane_dma_addr(vb, 0);
++
++		regs->avs2_addr.reg164_180_ref_base[pos] = buf_dma;
++		regs->avs2_addr.reg182_198_colmv_base[pos] = buf_dma + ctx->colmv_offset;
++		regs->avs2_param.reg067_098_ref_poc[pos] = (u32)f->scene_ref_poc;
++	}
++
++	regs->avs2_param.reg099_ref_info_low = (u32)(ref_flag & 0xffffffff);
++	regs->avs2_param.reg100_ref_info_high = (u32)(ref_flag >> 32);
++	regs->common_addr.error_ref_base = err_ref_addr ? err_ref_addr : dst_addr;
++
++	/* Bitstream */
++	rlc_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
++	regs->common_addr.rlc_base = rlc_addr;
++	regs->common_addr.rlcwrite_base = rlc_addr;
++
++	/* RCB buffers */
++	for (i = 0; i < rkvdec_rcb_buf_count(ctx); i++)
++		regs->common_addr.rcb_base[i] = rkvdec_rcb_buf_dma_addr(ctx, i);
++
++	/* SHPH & scaling list DMA tables */
++	regs->avs2_addr.reg161_pps_base = priv_dma + offsetof(struct rkvdec_avs2_priv_tbl, shph);
++	regs->avs2_addr.reg181_scanlist_addr = priv_dma + offsetof(struct rkvdec_avs2_priv_tbl, scalist);
++
++	rkvdec_avs2_write_regs(ctx);
++}
++
++static int rkvdec_avs2_adjust_fmt(struct rkvdec_ctx *ctx, struct v4l2_format *f)
++{
++	struct v4l2_pix_format_mplane *fmt = &f->fmt.pix_mp;
++
++	fmt->num_planes = 1;
++	if (!fmt->plane_fmt[0].sizeimage)
++		fmt->plane_fmt[0].sizeimage = fmt->width * fmt->height * RKVDEC_AVS2_MAX_DEPTH;
++	return 0;
++}
++
++static int rkvdec_avs2_validate_frame(struct rkvdec_ctx *ctx,
++				      const struct v4l2_ctrl_avs2_frame *f)
++{
++	if (f->chroma_format_idc != 1)
++		return -EINVAL;
++	if (f->bit_depth_luma_minus8 != f->bit_depth_chroma_minus8)
++		return -EINVAL;
++	if (f->bit_depth_luma_minus8 != 0 && f->bit_depth_luma_minus8 != 2)
++		return -EINVAL;
++	if (f->pic_width_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.width ||
++	    f->pic_height_in_luma_samples > ctx->coded_fmt.fmt.pix_mp.height)
++		return -EINVAL;
++	return 0;
++}
++
++static int rkvdec_avs2_start(struct rkvdec_ctx *ctx)
++{
++	struct rkvdec_dev *rkvdec = ctx->dev;
++	struct rkvdec_avs2_ctx *avs2_ctx;
++	struct rkvdec_avs2_priv_tbl *priv_tbl;
++
++	avs2_ctx = kzalloc(sizeof(*avs2_ctx), GFP_KERNEL);
++	if (!avs2_ctx)
++		return -ENOMEM;
++
++	priv_tbl = dma_alloc_coherent(rkvdec->dev, sizeof(*priv_tbl),
++				      &avs2_ctx->priv_tbl.dma, GFP_KERNEL);
++	if (!priv_tbl) {
++		kfree(avs2_ctx);
++		return -ENOMEM;
++	}
++
++	avs2_ctx->priv_tbl.size = sizeof(*priv_tbl);
++	avs2_ctx->priv_tbl.cpu = priv_tbl;
++	ctx->priv = avs2_ctx;
++	return 0;
++}
++
++static void rkvdec_avs2_stop(struct rkvdec_ctx *ctx)
++{
++	struct rkvdec_avs2_ctx *avs2_ctx = ctx->priv;
++	struct rkvdec_dev *rkvdec = ctx->dev;
++
++	dma_free_coherent(rkvdec->dev, avs2_ctx->priv_tbl.size,
++			  avs2_ctx->priv_tbl.cpu, avs2_ctx->priv_tbl.dma);
++	kfree(avs2_ctx);
++}
++
++static int rkvdec_avs2_run(struct rkvdec_ctx *ctx)
++{
++	struct rkvdec_dev *rkvdec = ctx->dev;
++	struct rkvdec_avs2_ctx *avs2_ctx = ctx->priv;
++	struct rkvdec_avs2_run run;
++	struct v4l2_ctrl *ctrl;
++
++	rkvdec_run_preamble(ctx, &run.base);
++	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AVS2_FRAME);
++	run.frame = ctrl ? ctrl->p_cur.p : NULL;
++	if (!run.frame) {
++		rkvdec_run_postamble(ctx, &run.base);
++		return -EINVAL;
++	}
++
++	assemble_hw_shph(avs2_ctx, run.frame);
++	assemble_hw_scalist(avs2_ctx, run.frame);
++	config_registers(ctx, &run);
++
++	rkvdec_run_postamble(ctx, &run.base);
++	rkvdec_schedule_watchdog(rkvdec, avs2_ctx->regs.common.reg032_timeout_threshold);
++
++	writel(VDPU381_DEC_E_BIT, rkvdec->regs + VDPU381_REG_DEC_E);
++	return 0;
++}
++
++static int rkvdec_avs2_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
++{
++	if (ctrl->id == V4L2_CID_STATELESS_AVS2_FRAME)
++		return rkvdec_avs2_validate_frame(ctx, ctrl->p_new.p_avs2_frame);
++	return 0;
++}
++
++static enum rkvdec_image_fmt rkvdec_avs2_get_image_fmt(struct rkvdec_ctx *ctx,
++						       struct v4l2_ctrl *ctrl)
++{
++	const struct v4l2_ctrl_avs2_frame *f = ctrl->p_new.p_avs2_frame;
++
++	if (ctrl->id != V4L2_CID_STATELESS_AVS2_FRAME)
++		return RKVDEC_IMG_FMT_ANY;
++
++	if (f->bit_depth_luma_minus8 == 0)
++		return RKVDEC_IMG_FMT_420_8BIT;
++	if (f->bit_depth_luma_minus8 == 2)
++		return RKVDEC_IMG_FMT_420_10BIT;
++
++	return RKVDEC_IMG_FMT_ANY;
++}
++
++const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_avs2_fmt_ops = {
++	.adjust_fmt = rkvdec_avs2_adjust_fmt,
++	.start = rkvdec_avs2_start,
++	.stop = rkvdec_avs2_stop,
++	.run = rkvdec_avs2_run,
++	.try_ctrl = rkvdec_avs2_try_ctrl,
++	.get_image_fmt = rkvdec_avs2_get_image_fmt,
++};
