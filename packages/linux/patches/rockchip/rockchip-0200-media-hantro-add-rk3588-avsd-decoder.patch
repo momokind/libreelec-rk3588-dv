@@ -1,0 +1,976 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] media: hantro: add RK3588 AVSD-Plus (AVS1-P2 / AVS+) stateless decoder
+
+Integrate Rockchip RK3588 AVSD-Plus (0xfdb51000, sharing PD_VDPU, ACLK_VPU/HCLK_VPU,
+vpu121_mmu, and GIC_SPI 119 with vpu121) into the Hantro VPU driver via a dedicated
+rockchip,rk3588-vpu121 variant supporting V4L2_PIX_FMT_AVS_PLUS_FRAME alongside
+existing VDPU2 formats, including 1080i two-field interlaced decoding.
+
+--- a/drivers/media/platform/verisilicon/Makefile
++++ b/drivers/media/platform/verisilicon/Makefile
+@@ -34,6 +34,7 @@
+ 		rockchip_vpu2_hw_h264_dec.o \
+ 		rockchip_vpu2_hw_mpeg2_dec.o \
+ 		rockchip_vpu2_hw_vp8_dec.o \
++		rockchip_vpu121_avsd_dec.o \
+ 		rockchip_vpu981_hw_av1_dec.o \
+ 		rockchip_av1_filmgrain.o \
+ 		rockchip_av1_entropymode.o \
+--- a/drivers/media/platform/verisilicon/hantro.h
++++ b/drivers/media/platform/verisilicon/hantro.h
+@@ -39,6 +39,7 @@
+ #define HANTRO_HEVC_DECODER	BIT(19)
+ #define HANTRO_VP9_DECODER	BIT(20)
+ #define HANTRO_AV1_DECODER	BIT(21)
++#define HANTRO_AVS_PLUS_DECODER	BIT(22)
+ #define HANTRO_DECODERS		0xffff0000
+ 
+ /**
+@@ -123,6 +124,7 @@
+ 	HANTRO_MODE_HEVC_DEC,
+ 	HANTRO_MODE_VP9_DEC,
+ 	HANTRO_MODE_AV1_DEC,
++	HANTRO_MODE_AVS_PLUS_DEC,
+ };
+ 
+ /*
+@@ -274,6 +276,7 @@
+ 		struct hantro_hevc_dec_hw_ctx hevc_dec;
+ 		struct hantro_vp9_dec_hw_ctx vp9_dec;
+ 		struct hantro_av1_dec_hw_ctx av1_dec;
++		struct hantro_avsplus_dec_hw_ctx avsplus_dec;
+ 	};
+ };
+ 
+--- a/drivers/media/platform/verisilicon/hantro_hw.h
++++ b/drivers/media/platform/verisilicon/hantro_hw.h
+@@ -289,6 +289,10 @@
+ 	u32 order_hints[V4L2_AV1_TOTAL_REFS_PER_FRAME];
+ 	struct vb2_v4l2_buffer *vb2_ref;
+ };
++
++struct hantro_avsplus_dec_hw_ctx {
++	struct hantro_aux_buf mv_buf;
++};
+ 
+ /**
+  * struct hantro_av1_dec_hw_ctx
+@@ -415,6 +419,7 @@
+ extern const struct hantro_variant rk3568_vepu_variant;
+ extern const struct hantro_variant rk3568_vpu_variant;
+ extern const struct hantro_variant rk3588_vpu981_variant;
++extern const struct hantro_variant rk3588_vpu121_variant;
+ extern const struct hantro_variant sama5d4_vdec_variant;
+ extern const struct hantro_variant sunxi_vpu_variant;
+ extern const struct hantro_variant stm32mp25_vdec_variant;
+@@ -518,4 +523,10 @@
+ void hantro_g2_reset(struct hantro_ctx *ctx);
+ irqreturn_t hantro_g2_irq(int irq, void *dev_id);
+ 
++int rockchip_vpu121_avsd_dec_init(struct hantro_ctx *ctx);
++void rockchip_vpu121_avsd_dec_exit(struct hantro_ctx *ctx);
++void rockchip_vpu121_avsd_dec_reset(struct hantro_ctx *ctx);
++int rockchip_vpu121_avsd_dec_run(struct hantro_ctx *ctx);
++irqreturn_t rockchip_vpu121_avsd_irq(struct hantro_dev *vpu);
++
+ #endif /* HANTRO_HW_H_ */
+--- a/drivers/media/platform/verisilicon/hantro_drv.c
++++ b/drivers/media/platform/verisilicon/hantro_drv.c
+@@ -215,8 +215,9 @@
+ 	 * for faster allocation. Also, no CPU access on the source queue,
+ 	 * so no kernel mapping needed.
+ 	 */
+-	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES |
+-			    DMA_ATTR_NO_KERNEL_MAPPING;
++	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
++	if (!(ctx->dev->variant->codec & HANTRO_AVS_PLUS_DECODER))
++		src_vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
+ 	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+ 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	src_vq->lock = &ctx->dev->vpu_mutex;
+@@ -590,6 +591,11 @@
+ 		.cfg = {
+ 			.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+ 		},
++	}, {
++		.codec = HANTRO_AVS_PLUS_DECODER,
++		.cfg = {
++			.id = V4L2_CID_STATELESS_AVS_PLUS_FRAME,
++		},
+ 	},
+ };
+ 
+@@ -719,6 +725,7 @@
+ 	{ .compatible = "rockchip,rk3399-vpu", .data = &rk3399_vpu_variant, },
+ 	{ .compatible = "rockchip,rk3568-vepu", .data = &rk3568_vepu_variant, },
+ 	{ .compatible = "rockchip,rk3568-vpu", .data = &rk3568_vpu_variant, },
++	{ .compatible = "rockchip,rk3588-vpu121", .data = &rk3588_vpu121_variant, },
+ 	{ .compatible = "rockchip,rk3588-vepu121", .data = &rk3568_vepu_variant, },
+ 	{ .compatible = "rockchip,rk3588-av1-vpu", .data = &rk3588_vpu981_variant, },
+ #endif
+--- a/drivers/media/platform/verisilicon/rockchip_vpu_hw.c
++++ b/drivers/media/platform/verisilicon/rockchip_vpu_hw.c
+@@ -279,6 +279,73 @@
+ 	},
+ };
+ 
++static const struct hantro_fmt rk3588_vpu121_dec_fmts[] = {
++	{
++		.fourcc = V4L2_PIX_FMT_NV12,
++		.codec_mode = HANTRO_MODE_NONE,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_FHD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_FHD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_H264_SLICE,
++		.codec_mode = HANTRO_MODE_H264_DEC,
++		.max_depth = 2,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_FHD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_FHD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_MPEG2_SLICE,
++		.codec_mode = HANTRO_MODE_MPEG2_DEC,
++		.max_depth = 2,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_FHD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_FHD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_VP8_FRAME,
++		.codec_mode = HANTRO_MODE_VP8_DEC,
++		.max_depth = 2,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_UHD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_UHD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_AVS_PLUS_FRAME,
++		.codec_mode = HANTRO_MODE_AVS_PLUS_DEC,
++		.max_depth = 2,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_FHD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_FHD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++};
++
+ static const struct hantro_fmt rockchip_vpu981_postproc_fmts[] = {
+ 	{
+ 		.fourcc = V4L2_PIX_FMT_NV12,
+@@ -402,6 +469,16 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static irqreturn_t rk3588_vpu121_vdpu_irq(int irq, void *dev_id)
++{
++	struct hantro_dev *vpu = dev_id;
++
++	if (rockchip_vpu121_avsd_irq(vpu) == IRQ_HANDLED)
++		return IRQ_HANDLED;
++
++	return rockchip_vpu2_vdpu_irq(irq, dev_id);
++}
++
+ static irqreturn_t rockchip_vpu2_vepu_irq(int irq, void *dev_id)
+ {
+ 	struct hantro_dev *vpu = dev_id;
+@@ -596,6 +673,33 @@
+ 		.exit = hantro_vp8_dec_exit,
+ 	},
+ };
++
++static const struct hantro_codec_ops rk3588_vpu121_codec_ops[] = {
++	[HANTRO_MODE_H264_DEC] = {
++		.run = rockchip_vpu2_h264_dec_run,
++		.reset = rockchip_vpu2_dec_reset,
++		.init = hantro_h264_dec_init,
++		.exit = hantro_h264_dec_exit,
++	},
++	[HANTRO_MODE_MPEG2_DEC] = {
++		.run = rockchip_vpu2_mpeg2_dec_run,
++		.reset = rockchip_vpu2_dec_reset,
++		.init = hantro_mpeg2_dec_init,
++		.exit = hantro_mpeg2_dec_exit,
++	},
++	[HANTRO_MODE_VP8_DEC] = {
++		.run = rockchip_vpu2_vp8_dec_run,
++		.reset = rockchip_vpu2_dec_reset,
++		.init = hantro_vp8_dec_init,
++		.exit = hantro_vp8_dec_exit,
++	},
++	[HANTRO_MODE_AVS_PLUS_DEC] = {
++		.run = rockchip_vpu121_avsd_dec_run,
++		.reset = rockchip_vpu121_avsd_dec_reset,
++		.init = rockchip_vpu121_avsd_dec_init,
++		.exit = rockchip_vpu121_avsd_dec_exit,
++	},
++};
+ 
+ static const struct hantro_codec_ops rk3568_vepu_codec_ops[] = {
+ 	[HANTRO_MODE_JPEG_ENC] = {
+@@ -648,6 +753,14 @@
+ 	{ "vdpu", rk3588_vpu981_irq },
+ };
+ 
++static const struct hantro_irq rk3588_vpu121_irqs[] = {
++	{ "vdpu", rk3588_vpu121_vdpu_irq },
++};
++
++static const char * const rk3588_vpu121_reg_names[] = {
++	"vdpu", "avsd"
++};
++
+ static const char * const rockchip_vpu_clk_names[] = {
+ 	"aclk", "hclk"
+ };
+@@ -784,6 +897,22 @@
+ 	.clk_names = rockchip_vpu_clk_names,
+ 	.num_clocks = ARRAY_SIZE(rockchip_vpu_clk_names)
+ };
++
++const struct hantro_variant rk3588_vpu121_variant = {
++	.dec_offset = 0x400,
++	.dec_fmts = rk3588_vpu121_dec_fmts,
++	.num_dec_fmts = ARRAY_SIZE(rk3588_vpu121_dec_fmts),
++	.codec = HANTRO_MPEG2_DECODER | HANTRO_VP8_DECODER |
++		 HANTRO_H264_DECODER | HANTRO_AVS_PLUS_DECODER,
++	.codec_ops = rk3588_vpu121_codec_ops,
++	.irqs = rk3588_vpu121_irqs,
++	.num_irqs = ARRAY_SIZE(rk3588_vpu121_irqs),
++	.init = rockchip_vpu_hw_init,
++	.clk_names = rockchip_vpu_clk_names,
++	.num_clocks = ARRAY_SIZE(rockchip_vpu_clk_names),
++	.reg_names = rk3588_vpu121_reg_names,
++	.num_regs = ARRAY_SIZE(rk3588_vpu121_reg_names),
++};
+ 
+ const struct hantro_variant px30_vpu_variant = {
+ 	.enc_offset = 0x0,
+--- /dev/null
++++ b/drivers/media/platform/verisilicon/rockchip_vpu121_avsd_dec.c
+@@ -0,0 +1,698 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Rockchip RK3588 AVSD-Plus (AVS1-P2 / AVS+ 1080p60 / 1080i50) stateless decoder backend
++ *
++ * Register layout matches Rockchip MPP hal_avsd_plus_reg.h / hal_avsd_plus.c
++ * (60 x 32-bit Hantro G1-derived registers at 0xfdb51000, sharing PD_VDPU,
++ * ACLK_VPU/HCLK_VPU, vpu121_mmu, and GIC_SPI 119 with vpu121).
++ */
++
++#include <linux/dma-mapping.h>
++#include <linux/io.h>
++#include <linux/string.h>
++#include <media/v4l2-mem2mem.h>
++
++#include "hantro.h"
++#include "hantro_hw.h"
++
++#define AVSD_REG_COUNT		60
++#define AVSD_MV_BUF_SIZE	(1920 * 1088 * 2) /* matches MPP hal_avsd_plus.c */
++
++#define AVSD_SW01_DEC_E		BIT(0)
++#define AVSD_SW01_DEC_IRQ	BIT(8)
++#define AVSD_SW01_DEC_RDY_INT	BIT(12)
++
++struct avsd_plus_regs {
++	u32 sw00;
++	struct {
++		u32 dec_e : 1;
++		u32 reserve0 : 3;
++		u32 dec_irq_dis : 1;
++		u32 dec_abort_e : 1;
++		u32 reserve1 : 2;
++		u32 dec_irq : 1;
++		u32 reserve2 : 2;
++		u32 dec_abort_int : 1;
++		u32 dec_rdy_int : 1;
++		u32 dec_bus_int : 1;
++		u32 dec_buffer_int : 1;
++		u32 reserve3 : 1;
++		u32 dec_error_int : 1;
++		u32 reserve4 : 1;
++		u32 dec_timeout : 1;
++		u32 reserve5 : 5;
++		u32 dec_pic_inf : 1;
++		u32 reserve6 : 7;
++	} sw01;
++	struct {
++		u32 dec_max_burst : 5;
++		u32 dec_scmd_dis : 1;
++		u32 dec_adv_pre_dis : 1;
++		u32 tiled_mode_lsb : 1;
++		u32 dec_out_endian : 1;
++		u32 dec_in_endian : 1;
++		u32 dec_clk_gate_e : 1;
++		u32 dec_latency : 6;
++		u32 dec_out_tiled_e : 1;
++		u32 dec_data_disc_e : 1;
++		u32 dec_outswap32_e : 1;
++		u32 dec_inswap32_e : 1;
++		u32 dec_strendian_e : 1;
++		u32 dec_strswap32_e : 1;
++		u32 dec_timeout_e : 1;
++		u32 dec_axi_rd_id : 8;
++	} sw02;
++	struct {
++		u32 dec_axi_wr_id : 8;
++		u32 dec_ahb_hlock_e : 1;
++		u32 picord_count_e : 1;
++		u32 reserve0 : 1;
++		u32 reftopfirst_e : 1;
++		u32 write_mvs_e : 1;
++		u32 pic_fixed_quant : 1;
++		u32 filtering_dis : 1;
++		u32 dec_out_dis : 1;
++		u32 ref_topfield_e : 1;
++		u32 reserve1 : 1;
++		u32 fwd_interlace_e : 1;
++		u32 pic_topfiled_e : 1;
++		u32 pic_inter_e : 1;
++		u32 pic_b_e : 1;
++		u32 pic_fieldmode_e : 1;
++		u32 pic_interlace_e : 1;
++		u32 reserve2 : 2;
++		u32 skip_mode : 1;
++		u32 rlc_mode_e : 1;
++		u32 dec_mode : 4;
++	} sw03;
++	struct {
++		u32 pic_refer_flag : 1;
++		u32 reverse0 : 10;
++		u32 pic_mb_height_p : 8;
++		u32 mb_width_off : 4;
++		u32 pic_mb_width : 9;
++	} sw04;
++	struct {
++		u32 beta_offset : 5;
++		u32 alpha_offset : 5;
++		u32 reserve1 : 16;
++		u32 strm_start_bit : 6;
++	} sw05;
++	struct {
++		u32 stream_len : 24;
++		u32 stream_len_ext : 1;
++		u32 init_qp : 6;
++		u32 start_code_e : 1;
++	} sw06;
++	struct {
++		u32 reserve0 : 25;
++		u32 avs_h_ext : 1;
++		u32 reserve1 : 6;
++	} sw07;
++	u32 sw08;
++	u32 sw09;
++	u32 sw10;
++	u32 sw11;
++	u32 sw12_rlc_vlc_base;
++	u32 sw13_dec_out_base;
++	u32 sw14_refer0_base;
++	u32 sw15_refer1_base;
++	u32 sw16_refer2_base;
++	u32 sw17_refer3_base;
++	struct {
++		u32 prev_anc_type : 1;
++		u32 reverse0 : 31;
++	} sw18;
++	u32 sw19_27[9];
++	struct {
++		u32 ref_invd_cur_0 : 16;
++		u32 ref_invd_cur_1 : 16;
++	} sw28;
++	struct {
++		u32 ref_invd_cur_2 : 16;
++		u32 ref_invd_cur_3 : 16;
++	} sw29;
++	struct {
++		u32 ref_dist_cur_0 : 16;
++		u32 ref_dist_cur_1 : 16;
++	} sw30;
++	struct {
++		u32 ref_dist_cur_2 : 16;
++		u32 ref_dist_cur_3 : 16;
++	} sw31;
++	struct {
++		u32 ref_invd_col_0 : 16;
++		u32 ref_invd_col_1 : 16;
++	} sw32;
++	struct {
++		u32 ref_invd_col_2 : 16;
++		u32 ref_invd_col_3 : 16;
++	} sw33;
++	struct {
++		u32 reserve0 : 2;
++		u32 pred_bc_tap_1_1 : 10;
++		u32 pred_bc_tap_1_0 : 10;
++		u32 pred_bc_tap_0_3 : 10;
++	} sw34;
++	struct {
++		u32 reserve0 : 12;
++		u32 pred_bc_tap_1_3 : 10;
++		u32 pred_bc_tap_1_2 : 10;
++	} sw35;
++	u32 sw36_40[5];
++	u32 sw41_dir_mv_base;
++	struct {
++		u32 ref_delta_cur_3 : 3;
++		u32 ref_delta_cur_2 : 3;
++		u32 ref_delta_cur_1 : 3;
++		u32 ref_delta_cur_0 : 3;
++		u32 ref_delta_col_3 : 3;
++		u32 ref_delta_col_2 : 3;
++		u32 ref_delta_col_1 : 3;
++		u32 ref_delta_col_0 : 3;
++		u32 weight_qp_1 : 8;
++	} sw42;
++	struct {
++		u32 weight_qp_5 : 8;
++		u32 weight_qp_4 : 8;
++		u32 weight_qp_3 : 8;
++		u32 weight_qp_2 : 8;
++	} sw43;
++	struct {
++		u32 weight_qp_0 : 8;
++		u32 qp_delta_cr : 6;
++		u32 qp_delta_cb : 6;
++		u32 pb_field_enhance_e : 1;
++		u32 no_fwd_ref_e : 1;
++		u32 avs_aec_e : 1;
++		u32 weight_qp_model : 2;
++		u32 weight_qp_e : 1;
++		u32 dec_avsp_ena : 1;
++		u32 reserve0 : 5;
++	} sw44;
++	u32 sw45_dir_mv_base2;
++	u32 sw46;
++	u32 sw47;
++	struct {
++		u32 reserve0 : 14;
++		u32 startmb_y : 9;
++		u32 startmb_x : 9;
++	} sw48;
++	struct {
++		u32 reserve0 : 2;
++		u32 pred_bc_tap_0_2 : 10;
++		u32 pred_bc_tap_0_1 : 10;
++		u32 pred_bc_tap_0_0 : 10;
++	} sw49;
++	u32 sw50;
++	u32 sw51_54[4];
++	struct {
++		u32 apf_threshold : 14;
++		u32 refbu2_picid : 5;
++		u32 refbu2_thr : 12;
++		u32 refbu2_buf_e : 1;
++	} sw55;
++	u32 sw56;
++	u32 sw57;
++	struct {
++		u32 reserve0 : 31;
++		u32 serv_merge_dis : 1;
++	} sw58;
++	u32 sw59;
++} __packed;
++
++/* Per-device state for 2-field interlaced AVS+ frame decoding */
++static bool avsd_expect_second_field;
++static struct v4l2_ctrl_avs_plus_frame avsd_saved_ctrl;
++static dma_addr_t avsd_saved_src_dma;
++static dma_addr_t avsd_saved_dst_dma;
++static dma_addr_t avsd_saved_ref0_dma;
++static dma_addr_t avsd_saved_ref1_dma;
++static dma_addr_t avsd_saved_mv_dma;
++static u32 avsd_saved_stream_len;
++static const u8 *avsd_saved_src_vaddr;
++
++int rockchip_vpu121_avsd_dec_init(struct hantro_ctx *ctx)
++{
++	struct hantro_dev *vpu = ctx->dev;
++	struct hantro_avsplus_dec_hw_ctx *avsd = &ctx->avsplus_dec;
++
++	avsd->mv_buf.size = AVSD_MV_BUF_SIZE;
++	avsd->mv_buf.cpu = dma_alloc_coherent(vpu->dev, avsd->mv_buf.size,
++					      &avsd->mv_buf.dma, GFP_KERNEL);
++	if (!avsd->mv_buf.cpu)
++		return -ENOMEM;
++
++	return 0;
++}
++
++void rockchip_vpu121_avsd_dec_exit(struct hantro_ctx *ctx)
++{
++	struct hantro_dev *vpu = ctx->dev;
++	struct hantro_avsplus_dec_hw_ctx *avsd = &ctx->avsplus_dec;
++
++	if (avsd->mv_buf.cpu) {
++		dma_free_coherent(vpu->dev, avsd->mv_buf.size,
++				  avsd->mv_buf.cpu, avsd->mv_buf.dma);
++		avsd->mv_buf.cpu = NULL;
++	}
++}
++
++void rockchip_vpu121_avsd_dec_reset(struct hantro_ctx *ctx)
++{
++	struct hantro_dev *vpu = ctx->dev;
++
++	avsd_expect_second_field = false;
++	if (vpu->reg_bases[1])
++		writel(0, vpu->reg_bases[1] + 0x04);
++}
++
++static dma_addr_t avsd_get_ref_addr(struct hantro_ctx *ctx, u64 ts,
++				    dma_addr_t fallback)
++{
++	struct vb2_queue *cap_q = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
++						  V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++	struct vb2_buffer *vb;
++
++	if (!ts)
++		return fallback;
++
++	vb = vb2_find_buffer(cap_q, ts);
++	if (!vb)
++		return fallback;
++
++	return hantro_get_dec_buf_addr(ctx, vb);
++}
++
++static void avsd_program_and_kick(void __iomem *base,
++				  const struct v4l2_ctrl_avs_plus_frame *ctrl,
++				  dma_addr_t src_dma, u32 data_offset,
++				  u32 stream_len, dma_addr_t dst_dma,
++				  dma_addr_t ref0_dma, dma_addr_t ref1_dma,
++				  dma_addr_t mv_dma, u8 first_field)
++{
++	struct avsd_plus_regs regs;
++	const u32 *raw;
++	u32 aligned_off, i;
++	s32 tmp;
++
++	memset(&regs, 0, sizeof(regs));
++
++	/* Hardware defaults matching MPP hal_avsd_plus.c */
++	regs.sw02.dec_out_endian = 1;
++	regs.sw02.dec_strendian_e = 1;
++	regs.sw02.dec_max_burst = 16;
++	regs.sw02.dec_outswap32_e = 1;
++	regs.sw02.dec_inswap32_e = 1;
++	regs.sw02.dec_strswap32_e = 1;
++	regs.sw02.dec_timeout_e = 1;
++	regs.sw02.dec_clk_gate_e = 1;
++	regs.sw02.dec_axi_rd_id = 0xff;
++	regs.sw55.apf_threshold = 8;
++
++	/* AVS interpolation filter taps (-1, 5, 5, -1) and (1, 7, 7, 1) */
++	regs.sw49.pred_bc_tap_0_0 = (-1) & 0x3ff;
++	regs.sw49.pred_bc_tap_0_1 = 5;
++	regs.sw49.pred_bc_tap_0_2 = 5;
++	regs.sw34.pred_bc_tap_0_3 = (-1) & 0x3ff;
++	regs.sw34.pred_bc_tap_1_0 = 1;
++	regs.sw34.pred_bc_tap_1_1 = 7;
++	regs.sw35.pred_bc_tap_1_2 = 7;
++	regs.sw35.pred_bc_tap_1_3 = 1;
++
++	/* Picture dimensions & mode */
++	regs.sw03.dec_mode = 11; /* DEC_MODE_AVS */
++	regs.sw04.pic_mb_width = (ctrl->width + 15) >> 4;
++	regs.sw04.pic_mb_height_p = ((ctrl->height + 15) >> 4) & 0xff;
++	regs.sw07.avs_h_ext = ((ctrl->height + 15) >> 12) & 0x1;
++
++	if (ctrl->picture_structure) {
++		regs.sw03.pic_interlace_e = 0;
++		regs.sw03.pic_fieldmode_e = 0;
++		regs.sw03.pic_topfiled_e = 0;
++	} else {
++		regs.sw03.pic_interlace_e = 1;
++		regs.sw03.pic_fieldmode_e = 1;
++		regs.sw03.pic_topfiled_e = ctrl->top_field_first ?
++			!!first_field : !first_field;
++	}
++
++	regs.sw03.pic_b_e = (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_B) ? 1 : 0;
++	regs.sw03.pic_inter_e = (ctrl->pic_coding_type != V4L2_AVS_PLUS_PIC_TYPE_I) ? 1 : 0;
++	regs.sw03.pic_fixed_quant = !!ctrl->fixed_picture_qp;
++	regs.sw03.filtering_dis = !!ctrl->loop_filter_disable;
++	regs.sw03.skip_mode = !!ctrl->skip_mode_flag;
++	regs.sw04.pic_refer_flag = !!ctrl->picture_reference_flag;
++
++	regs.sw05.alpha_offset = ctrl->alpha_c_offset & 0x1f;
++	regs.sw05.beta_offset = ctrl->beta_offset & 0x1f;
++
++	aligned_off = data_offset & ~7U;
++	regs.sw05.strm_start_bit = 8 * (data_offset & 7U);
++	regs.sw12_rlc_vlc_base = (u32)(src_dma + aligned_off);
++	if (stream_len > aligned_off)
++		stream_len -= aligned_off;
++	else
++		stream_len = 0;
++	regs.sw06.stream_len = stream_len & 0xffffff;
++	regs.sw06.stream_len_ext = (stream_len >> 24) & 0x1;
++	regs.sw06.init_qp = ctrl->picture_qp & 0x3f;
++
++	/* AVS+ (profile 0x48) extensions */
++	if (ctrl->profile_id == 0x48) {
++		regs.sw44.dec_avsp_ena = 1;
++		regs.sw44.weight_qp_e = !!ctrl->weighting_quant_flag;
++		regs.sw44.avs_aec_e = !!ctrl->aec_enable;
++		regs.sw44.no_fwd_ref_e = !!ctrl->no_forward_reference_flag;
++		regs.sw44.pb_field_enhance_e = !!ctrl->pb_field_enhanced_flag;
++		if (ctrl->weighting_quant_flag) {
++			regs.sw44.qp_delta_cb = ctrl->chroma_quant_param_delta_cb & 0x3f;
++			regs.sw44.qp_delta_cr = ctrl->chroma_quant_param_delta_cr & 0x3f;
++			regs.sw44.weight_qp_model = ctrl->weighting_quant_model & 0x3;
++			regs.sw44.weight_qp_0 = ctrl->weighting_quant_param[0];
++			regs.sw42.weight_qp_1 = ctrl->weighting_quant_param[1];
++			regs.sw43.weight_qp_2 = ctrl->weighting_quant_param[2];
++			regs.sw43.weight_qp_3 = ctrl->weighting_quant_param[3];
++			regs.sw43.weight_qp_4 = ctrl->weighting_quant_param[4];
++			regs.sw43.weight_qp_5 = ctrl->weighting_quant_param[5];
++		}
++	}
++
++	/* Output & reference addresses */
++	if (ctrl->picture_structure || first_field)
++		regs.sw13_dec_out_base = (u32)dst_dma;
++	else
++		regs.sw13_dec_out_base = (u32)(dst_dma + ALIGN(ctrl->width, 16));
++
++	if (!first_field && !ctrl->picture_structure &&
++	    ctrl->pic_coding_type != V4L2_AVS_PLUS_PIC_TYPE_B) {
++		regs.sw14_refer0_base = (u32)dst_dma;
++		regs.sw15_refer1_base = (u32)ref0_dma;
++		regs.sw16_refer2_base = (u32)ref0_dma;
++		regs.sw17_refer3_base = (u32)ref1_dma;
++	} else {
++		regs.sw14_refer0_base = (u32)ref0_dma;
++		regs.sw15_refer1_base = (u32)ref0_dma;
++		regs.sw16_refer2_base = (u32)ref1_dma;
++		regs.sw17_refer3_base = (u32)ref1_dma;
++	}
++
++	/* Block distances for direct/temporal MV scaling */
++	if (ctrl->picture_structure) {
++		if (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_B) {
++			tmp = ctrl->has_ref0 ?
++				((2 * (s32)ctrl->ref0_distance - 2 * (s32)ctrl->picture_distance + 512) & 0x1ff) : 2;
++			if (!tmp)
++				tmp = 2;
++			regs.sw31.ref_dist_cur_2 = tmp;
++			regs.sw31.ref_dist_cur_3 = tmp;
++			regs.sw29.ref_invd_cur_2 = 512 / tmp;
++			regs.sw29.ref_invd_cur_3 = 512 / tmp;
++
++			if (ctrl->has_ref1) {
++				tmp = (2 * (s32)ctrl->picture_distance - 2 * (s32)ctrl->ref1_distance - 512) & 0x1ff;
++				if (!tmp)
++					tmp = 2;
++			}
++			regs.sw30.ref_dist_cur_0 = tmp;
++			regs.sw30.ref_dist_cur_1 = tmp;
++			regs.sw28.ref_invd_cur_0 = 512 / tmp;
++			regs.sw28.ref_invd_cur_1 = 512 / tmp;
++
++			if (ctrl->has_ref0 && ctrl->has_ref1) {
++				tmp = (2 * (s32)ctrl->ref0_distance - 2 * (s32)ctrl->ref1_distance - 512) & 0x1ff;
++				if (!tmp)
++					tmp = 2;
++			}
++			regs.sw32.ref_invd_col_0 = 16384 / tmp;
++			regs.sw32.ref_invd_col_1 = 16384 / tmp;
++
++			tmp = ctrl->future2prev_past_dist ? ctrl->future2prev_past_dist : 2;
++			regs.sw33.ref_invd_col_2 = 16384 / tmp;
++			regs.sw33.ref_invd_col_3 = 16384 / tmp;
++		} else {
++			tmp = ctrl->has_ref0 ?
++				((2 * (s32)ctrl->picture_distance - 2 * (s32)ctrl->ref0_distance - 512) & 0x1ff) : 2;
++			if (!tmp)
++				tmp = 2;
++			regs.sw30.ref_dist_cur_0 = tmp;
++			regs.sw30.ref_dist_cur_1 = tmp;
++			regs.sw28.ref_invd_cur_0 = 512 / tmp;
++			regs.sw28.ref_invd_cur_1 = 512 / tmp;
++
++			if (ctrl->has_ref1) {
++				tmp = (2 * (s32)ctrl->picture_distance - 2 * (s32)ctrl->ref1_distance - 512) & 0x1ff;
++				if (!tmp)
++					tmp = 2;
++			}
++			regs.sw31.ref_dist_cur_2 = tmp;
++			regs.sw31.ref_dist_cur_3 = tmp;
++			regs.sw29.ref_invd_cur_2 = 512 / tmp;
++			regs.sw29.ref_invd_cur_3 = 512 / tmp;
++		}
++	} else {
++		/* Field-coded interlaced picture */
++		if (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_B) {
++			tmp = ctrl->has_ref0 ?
++				((2 * (s32)ctrl->ref0_distance - 2 * (s32)ctrl->picture_distance + 512) & 0x1ff) : 2;
++			if (tmp < 2)
++				tmp = 2;
++			if (first_field) {
++				regs.sw31.ref_dist_cur_2 = tmp;
++				regs.sw31.ref_dist_cur_3 = tmp + 1;
++				regs.sw29.ref_invd_cur_2 = 512 / tmp;
++				regs.sw29.ref_invd_cur_3 = 512 / (tmp + 1);
++			} else {
++				regs.sw31.ref_dist_cur_2 = tmp - 1;
++				regs.sw31.ref_dist_cur_3 = tmp;
++				regs.sw29.ref_invd_cur_2 = 512 / (tmp - 1);
++				regs.sw29.ref_invd_cur_3 = 512 / tmp;
++			}
++
++			if (ctrl->has_ref1) {
++				tmp = (2 * (s32)ctrl->picture_distance - 2 * (s32)ctrl->ref1_distance - 512) & 0x1ff;
++				if (tmp < 2)
++					tmp = 2;
++			}
++			if (first_field) {
++				regs.sw30.ref_dist_cur_0 = tmp - 1;
++				regs.sw30.ref_dist_cur_1 = tmp;
++				regs.sw28.ref_invd_cur_0 = 512 / (tmp - 1);
++				regs.sw28.ref_invd_cur_1 = 512 / tmp;
++			} else {
++				regs.sw30.ref_dist_cur_0 = tmp;
++				regs.sw30.ref_dist_cur_1 = tmp + 1;
++				regs.sw28.ref_invd_cur_0 = 512 / tmp;
++				regs.sw28.ref_invd_cur_1 = 512 / (tmp + 1);
++			}
++
++			if (ctrl->has_ref0 && ctrl->has_ref1) {
++				tmp = (2 * (s32)ctrl->ref0_distance - 2 * (s32)ctrl->ref1_distance - 512) & 0x1ff;
++				if (tmp < 2)
++					tmp = 2;
++			}
++			if (ctrl->pb_field_enhanced_flag && !first_field) {
++				regs.sw32.ref_invd_col_0 = 16384 / (tmp - 1);
++				regs.sw32.ref_invd_col_1 = 16384 / tmp;
++				tmp = ctrl->future2prev_past_dist >= 2 ? ctrl->future2prev_past_dist : 2;
++				regs.sw33.ref_invd_col_2 = 16384 / (tmp - 1);
++				regs.sw33.ref_invd_col_3 = 16384 / tmp;
++			} else {
++				if (first_field) {
++					regs.sw32.ref_invd_col_0 = 16384 / (tmp - 1);
++					regs.sw32.ref_invd_col_1 = 16384 / tmp;
++				} else {
++					regs.sw32.ref_invd_col_0 = 16384;
++					regs.sw32.ref_invd_col_1 = 16384 / tmp;
++					regs.sw33.ref_invd_col_2 = 16384 / (tmp + 1);
++				}
++				tmp = ctrl->future2prev_past_dist >= 2 ? ctrl->future2prev_past_dist : 2;
++				if (first_field) {
++					regs.sw33.ref_invd_col_2 = 16384 / (tmp - 1);
++					regs.sw33.ref_invd_col_3 = 16384 / tmp;
++				} else {
++					regs.sw33.ref_invd_col_3 = 16384 / tmp;
++				}
++			}
++
++			if (regs.sw44.dec_avsp_ena) {
++				regs.sw42.ref_delta_col_0 = 2;
++				regs.sw42.ref_delta_col_2 = 2;
++				if (first_field) {
++					regs.sw42.ref_delta_cur_0 = 2;
++				} else {
++					regs.sw42.ref_delta_cur_2 = 6; /* -2 */
++					regs.sw42.ref_delta_cur_3 = 6; /* -2 */
++				}
++			}
++		} else {
++			tmp = ctrl->has_ref0 ?
++				((2 * (s32)ctrl->picture_distance - 2 * (s32)ctrl->ref0_distance - 512) & 0x1ff) : 2;
++			if (tmp < 2)
++				tmp = 2;
++			if (!first_field) {
++				regs.sw30.ref_dist_cur_0 = 1;
++				regs.sw31.ref_dist_cur_2 = tmp + 1;
++				regs.sw28.ref_invd_cur_0 = 512;
++				regs.sw29.ref_invd_cur_2 = 512 / (tmp + 1);
++			} else {
++				regs.sw30.ref_dist_cur_0 = tmp - 1;
++				regs.sw28.ref_invd_cur_0 = 512 / (tmp - 1);
++			}
++			regs.sw30.ref_dist_cur_1 = tmp;
++			regs.sw28.ref_invd_cur_1 = 512 / tmp;
++
++			if (ctrl->has_ref1) {
++				tmp = (2 * (s32)ctrl->picture_distance - 2 * (s32)ctrl->ref1_distance - 512) & 0x1ff;
++				if (tmp < 2)
++					tmp = 2;
++			}
++			if (first_field) {
++				regs.sw31.ref_dist_cur_2 = tmp - 1;
++				regs.sw31.ref_dist_cur_3 = tmp;
++				regs.sw29.ref_invd_cur_2 = 512 / (tmp - 1);
++				regs.sw29.ref_invd_cur_3 = 512 / tmp;
++			} else {
++				regs.sw31.ref_dist_cur_3 = tmp;
++				regs.sw29.ref_invd_cur_3 = 512 / tmp;
++			}
++		}
++	}
++
++	/* Motion vector buffer setup */
++	if (regs.sw44.dec_avsp_ena) {
++		if (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_P ||
++		    ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_I)
++			regs.sw03.write_mvs_e = 1;
++	} else {
++		if (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_P ||
++		    (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_I && !first_field))
++			regs.sw03.write_mvs_e = 1;
++	}
++
++	if (first_field ||
++	    (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_B && ctrl->prev_pic_structure)) {
++		regs.sw41_dir_mv_base = (u32)mv_dma;
++	} else {
++		u32 fw = (ctrl->width + 15) >> 4;
++		u32 fh = ctrl->progressive_frame ? ((ctrl->height + 15) >> 4) :
++						   (2 * ((ctrl->height + 31) >> 5));
++		u32 off = ALIGN((fw * fh) / 2, 2) * 16;
++
++		regs.sw41_dir_mv_base = (u32)(mv_dma + off);
++	}
++	if (regs.sw44.dec_avsp_ena)
++		regs.sw45_dir_mv_base2 = (u32)mv_dma;
++
++	regs.sw18.prev_anc_type = (!ctrl->prev_anc_is_intra ||
++				   (!first_field && !ctrl->prev_pic_structure)) ? 1 : 0;
++
++	if (!ctrl->prev_pic_structure) {
++		regs.sw16_refer2_base |= 2;
++		regs.sw17_refer3_base |= 3;
++	}
++
++	/* Program sw02..sw59, then kick sw01.dec_e = 1 */
++	raw = (const u32 *)&regs;
++	for (i = 2; i < AVSD_REG_COUNT; i++)
++		writel(raw[i], base + i * 4);
++
++	writel(AVSD_SW01_DEC_E, base + 0x04);
++}
++
++int rockchip_vpu121_avsd_dec_run(struct hantro_ctx *ctx)
++{
++	struct hantro_dev *vpu = ctx->dev;
++	const struct v4l2_ctrl_avs_plus_frame *ctrl;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	void __iomem *base = vpu->reg_bases[1];
++	dma_addr_t src_dma, dst_dma, ref0_dma, ref1_dma, mv_dma;
++	u32 stream_len;
++
++	if (!base)
++		return -ENODEV;
++
++	hantro_start_prepare_run(ctx);
++
++	ctrl = hantro_get_ctrl(ctx, V4L2_CID_STATELESS_AVS_PLUS_FRAME);
++	if (!ctrl)
++		return -EINVAL;
++
++	src_buf = hantro_get_src_buf(ctx);
++	dst_buf = hantro_get_dst_buf(ctx);
++
++	src_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
++	dst_dma = hantro_get_dec_buf_addr(ctx, &dst_buf->vb2_buf);
++	stream_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
++	mv_dma = ctx->avsplus_dec.mv_buf.dma;
++
++	ref0_dma = ctrl->has_ref0 ? avsd_get_ref_addr(ctx, ctrl->ref0_timestamp, dst_dma) : dst_dma;
++	ref1_dma = ctrl->has_ref1 ? avsd_get_ref_addr(ctx, ctrl->ref1_timestamp, ref0_dma) : ref0_dma;
++
++	avsd_saved_ctrl = *ctrl;
++	avsd_saved_src_dma = src_dma;
++	avsd_saved_dst_dma = dst_dma;
++	avsd_saved_ref0_dma = ref0_dma;
++	avsd_saved_ref1_dma = ref1_dma;
++	avsd_saved_mv_dma = mv_dma;
++	avsd_saved_stream_len = stream_len;
++	avsd_saved_src_vaddr = vb2_plane_vaddr(&src_buf->vb2_buf, 0);
++	avsd_expect_second_field = (ctrl->picture_structure == 0);
++
++	hantro_end_prepare_run(ctx);
++
++	avsd_program_and_kick(base, ctrl, src_dma, 0, stream_len,
++			      dst_dma, ref0_dma, ref1_dma, mv_dma, 1);
++	return 0;
++}
++
++irqreturn_t rockchip_vpu121_avsd_irq(struct hantro_dev *vpu)
++{
++	void __iomem *base = vpu->reg_bases[1];
++	u32 status;
++
++	if (!base)
++		return IRQ_NONE;
++
++	status = readl(base + 0x04);
++	if (!(status & AVSD_SW01_DEC_IRQ))
++		return IRQ_NONE;
++
++	writel(0, base + 0x04);
++
++	if (avsd_expect_second_field && (status & AVSD_SW01_DEC_RDY_INT)) {
++		u32 end_dma = readl(base + 12 * 4);
++		u32 off = (end_dma > (u32)avsd_saved_src_dma) ?
++			  (end_dma - (u32)avsd_saved_src_dma) : 0;
++		u32 found_off = 0;
++
++		avsd_expect_second_field = false;
++		if (avsd_saved_src_vaddr && off < avsd_saved_stream_len) {
++			u32 search = (off >= 8) ? (off - 8) : 0;
++			while (search + 3 < avsd_saved_stream_len) {
++				if (avsd_saved_src_vaddr[search] == 0x00 &&
++				    avsd_saved_src_vaddr[search + 1] == 0x00 &&
++				    avsd_saved_src_vaddr[search + 2] == 0x01) {
++					found_off = search;
++					break;
++				}
++				search++;
++			}
++		}
++		if (found_off > 0 && found_off < avsd_saved_stream_len) {
++			avsd_program_and_kick(base, &avsd_saved_ctrl,
++					      avsd_saved_src_dma, found_off,
++					      avsd_saved_stream_len,
++					      avsd_saved_dst_dma,
++					      avsd_saved_ref0_dma,
++					      avsd_saved_ref1_dma,
++					      avsd_saved_mv_dma, 0);
++			return IRQ_HANDLED;
++		}
++	}
++
++	avsd_expect_second_field = false;
++	hantro_irq_done(vpu, (status & AVSD_SW01_DEC_RDY_INT) ?
++			VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
++	return IRQ_HANDLED;
++}

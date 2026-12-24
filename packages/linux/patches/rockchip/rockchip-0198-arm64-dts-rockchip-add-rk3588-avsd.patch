@@ -1,0 +1,22 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] arm64: dts: rockchip: expose AVSD-Plus register block on RK3588 vpu121
+
+RK3588 integrates the AVSD-Plus (AVS1-P2 / AVS+ 1080p60) hardware decoder at
+0xfdb51000 (size 0x200), sharing GIC_SPI 119, ACLK_VPU/HCLK_VPU, PD_VDPU, and
+vpu121_mmu with vpu121 (0xfdb50000). Expose both register regions on vpu121
+so the Hantro VPU driver can serialize VDPU2 and AVSD-Plus cleanly without
+IOMMU or IRQ resource conflicts.
+
+--- a/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+@@ -1243,7 +1243,9 @@
+ 
+ 	vpu121: video-codec@fdb50000 {
+ 		compatible = "rockchip,rk3588-vpu121", "rockchip,rk3568-vpu";
+-		reg = <0x0 0xfdb50000 0x0 0x800>;
++		reg = <0x0 0xfdb50000 0x0 0x800>,
++		      <0x0 0xfdb51000 0x0 0x200>;
++		reg-names = "vdpu", "avsd";
+ 		interrupts = <GIC_SPI 119 IRQ_TYPE_LEVEL_HIGH 0>;
+ 		interrupt-names = "vdpu";
+ 		clocks = <&cru ACLK_VPU>, <&cru HCLK_VPU>;
