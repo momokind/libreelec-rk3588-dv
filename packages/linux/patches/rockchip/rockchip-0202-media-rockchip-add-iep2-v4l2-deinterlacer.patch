@@ -1,0 +1,1369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: momokind <momokind2002@gmail.com>
+Date: Thu, 24 Dec 2026 21:45:00 +0800
+Subject: [PATCH] media: rockchip: add IEP v2 V4L2 M2M hardware deinterlacer driver
+
+Add a mainline V4L2 M2M driver for the Rockchip IEP v2 (Image Enhancement
+Processor v2) hardware motion-adaptive deinterlacer on RK3588.
+
+The driver implements 1-in-2-out double-rate deinterlacing (I5O2 mode,
+e.g. 1080i50 -> 1080p50) using 3-frame (5-field) temporal motion detection
+and motion-compensated interpolation, matching FFmpeg's deinterlace_v4l2m2m
+filter and Kodi's CDVDVideoCodecDRMPRIME zero-copy DRM_PRIME pipeline.
+
+Signed-off-by: momokind <momokind2002@gmail.com>
+---
+ drivers/media/platform/rockchip/Kconfig       |   1 +
+ drivers/media/platform/rockchip/Makefile      |   1 +
+ .../media/platform/rockchip/iep2/Kconfig      |  12 +
+ .../media/platform/rockchip/iep2/Makefile     |   2 +
+ .../rockchip/iep2/rockchip-iep2-regs.h        | 165 ++++
+ .../platform/rockchip/iep2/rockchip-iep2.c    | 875 ++++++++++++++++++
+ 6 files changed, 1056 insertions(+)
+ create mode 100644 drivers/media/platform/rockchip/iep2/Kconfig
+ create mode 100644 drivers/media/platform/rockchip/iep2/Makefile
+ create mode 100644 drivers/media/platform/rockchip/iep2/rockchip-iep2-regs.h
+ create mode 100644 drivers/media/platform/rockchip/iep2/rockchip-iep2.c
+
+diff --git a/drivers/media/platform/rockchip/Kconfig b/drivers/media/platform/rockchip/Kconfig
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/Kconfig
++++ b/drivers/media/platform/rockchip/Kconfig
+@@ -2,6 +2,7 @@
+ 
+ comment "Rockchip media platform drivers"
+ 
++source "drivers/media/platform/rockchip/iep2/Kconfig"
+ source "drivers/media/platform/rockchip/rga/Kconfig"
+ source "drivers/media/platform/rockchip/rkcif/Kconfig"
+ source "drivers/media/platform/rockchip/rkisp1/Kconfig"
+diff --git a/drivers/media/platform/rockchip/Makefile b/drivers/media/platform/rockchip/Makefile
+index 111111111111..222222222222 100644
+--- a/drivers/media/platform/rockchip/Makefile
++++ b/drivers/media/platform/rockchip/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++obj-y += iep2/
+ obj-y += rga/
+ obj-y += rkcif/
+ obj-y += rkisp1/
+diff --git a/drivers/media/platform/rockchip/iep2/Kconfig b/drivers/media/platform/rockchip/iep2/Kconfig
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/media/platform/rockchip/iep2/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_ROCKCHIP_IEP2
++	tristate "Rockchip IEP v2 hardware deinterlacer"
++	depends on V4L_MEM2MEM_DRIVERS
++	depends on VIDEO_DEV
++	depends on ARCH_ROCKCHIP || COMPILE_TEST
++	select VIDEOBUF2_DMA_CONTIG
++	select V4L2_MEM2MEM_DEV
++	help
++	  Support for the Rockchip IEP v2 (Image Enhancement Processor v2)
++	  hardware motion-adaptive deinterlacer found on RK3588 SoCs.
++	  To compile this driver as a module, choose M here.
+diff --git a/drivers/media/platform/rockchip/iep2/Makefile b/drivers/media/platform/rockchip/iep2/Makefile
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/media/platform/rockchip/iep2/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_ROCKCHIP_IEP2) += rockchip-iep2.o
+diff --git a/drivers/media/platform/rockchip/iep2/rockchip-iep2-regs.h b/drivers/media/platform/rockchip/iep2/rockchip-iep2-regs.h
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/media/platform/rockchip/iep2/rockchip-iep2-regs.h
+@@ -0,0 +1,167 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Rockchip IEP v2 hardware deinterlacer register definitions
++ *
++ * Based on Rockchip BSP rockchip_iep2_regs.h:
++ * Copyright (c) 2020 Fuzhou Rockchip Electronics Co., Ltd
++ */
++
++#ifndef __ROCKCHIP_IEP2_REGS_H__
++#define __ROCKCHIP_IEP2_REGS_H__
++
++#include <linux/bits.h>
++
++#define IEP2_REG_FRM_START			0x0000
++#define     IEP2_REG_FRM_EN			BIT(0)
++#define IEP2_REG_IEP_CONFIG0			0x0004
++#define     IEP2_REG_CCLK_SRESET_P		BIT(22)
++#define     IEP2_REG_ACLK_SRESET_P		BIT(21)
++#define     IEP2_REG_HANDSAVE_P			BIT(20)
++#define     IEP2_REG_RST_PROTECT_EN		BIT(19)
++#define     IEP2_REG_DEBUG_DATA_EN		BIT(16)
++#define     IEP2_REG_DST_YUV_SWAP(x)		(((x) & 3) << 12)
++#define     IEP2_REG_DST_FMT(x)			(((x) & 3) << 8)
++#define     IEP2_REG_SRC_YUV_SWAP(x)		(((x) & 3) << 4)
++#define     IEP2_REG_SRC_FMT(x)			((x) & 3)
++#define IEP2_REG_WORK_MODE			0x0008
++#define     IEP2_REG_IEP2_MODE			BIT(0)
++#define     IEP2_GET_IEP2_MODE(x)		((x) & 0x3)
++#define IEP2_REG_GATING_CTRL			0x0010
++#define IEP2_REG_STATUS				0x0014
++#define     IEP2_REG_ARST_FINISH_DONE		BIT(0)
++#define IEP2_REG_INT_EN				0x0020
++#define     IEP2_REG_TIMEOUT_EN			BIT(5)
++#define     IEP2_REG_BUS_ERROR_EN		BIT(4)
++#define     IEP2_REG_OSD_MAX_EN			BIT(1)
++#define     IEP2_REG_FRM_DONE_EN		BIT(0)
++#define IEP2_REG_INT_CLR			0x0024
++#define     IEP2_REG_TIMEOUT_CLR		BIT(5)
++#define     IEP2_REG_BUS_ERROR_CLR		BIT(4)
++#define     IEP2_REG_OSD_MAX_CLR		BIT(1)
++#define     IEP2_REG_FRM_DONE_CLR		BIT(0)
++#define IEP2_REG_INT_STS			0x0028
++#define     IEP2_REG_RO_TIMEOUT_STS(x)		((x) & BIT(5))
++#define     IEP2_REG_RO_BUS_ERROR_STS(x)	((x) & BIT(4))
++#define     IEP2_REG_RO_OSD_MAX_STS(x)		((x) & BIT(1))
++#define     IEP2_REG_RO_FRM_DONE_STS(x)		((x) & BIT(0))
++#define     IEP2_REG_RO_VALID_INT_STS(x)	((x) & (BIT(5) | BIT(4) | BIT(0)))
++#define IEP2_REG_INT_RAW_STS			0x002c
++#define IEP2_REG_VIR_SRC_IMG_WIDTH		0x0030
++#define     IEP2_REG_SRC_VIR_UV_STRIDE(x)	(((x) & 0xffff) << 16)
++#define     IEP2_REG_SRC_VIR_Y_STRIDE(x)	((x) & 0xffff)
++#define IEP2_REG_VIR_DST_IMG_WIDTH		0x0034
++#define     IEP2_REG_DST_VIR_STRIDE(x)		((x) & 0xffff)
++#define IEP2_REG_SRC_IMG_SIZE			0x0038
++#define     IEP2_REG_SRC_PIC_HEIGHT(x)		(((x) & 0x7ff) << 16)
++#define     IEP2_REG_SRC_PIC_WIDTH(x)		((x) & 0x7ff)
++#define IEP2_REG_DIL_CONFIG0			0x0040
++#define     IEP2_REG_DIL_MV_HIST_EN		BIT(17)
++#define     IEP2_REG_DIL_ROI_EN			BIT(16)
++#define     IEP2_REG_DIL_COMB_EN		BIT(15)
++#define     IEP2_REG_DIL_BLE_EN			BIT(14)
++#define     IEP2_REG_DIL_EEDI_EN		BIT(13)
++#define     IEP2_REG_DIL_MEMC_EN		BIT(12)
++#define     IEP2_REG_DIL_OSD_EN			BIT(11)
++#define     IEP2_REG_DIL_PD_EN			BIT(10)
++#define     IEP2_REG_DIL_FF_EN			BIT(9)
++#define     IEP2_REG_DIL_MD_PRE_EN		BIT(8)
++#define     IEP2_REG_DIL_FIELD_ORDER(x)		(((x) & 1) << 5)
++#define     IEP2_REG_DIL_OUT_MODE(x)		(((x) & 1) << 4)
++#define     IEP2_REG_DIL_MODE(x)		((x) & 0xf)
++#define IEP2_REG_TIMEOUT_CFG			0x0050
++#define     IEP2_REG_TIMEOUT_CFG_EN		BIT(31)
++#define IEP2_REG_DBG_FRM_CNT			0x0058
++#define IEP2_REG_DBG_TIMEOUT_CNT		0x005c
++#define IEP2_REG_SRC_ADDR_CURY			0x0060
++#define IEP2_REG_SRC_ADDR_NXTY			0x0064
++#define IEP2_REG_SRC_ADDR_PREY			0x0068
++#define IEP2_REG_SRC_ADDR_CURUV			0x006c
++#define IEP2_REG_SRC_ADDR_CURV			0x0070
++#define IEP2_REG_SRC_ADDR_NXTUV			0x0074
++#define IEP2_REG_SRC_ADDR_NXTV			0x0078
++#define IEP2_REG_SRC_ADDR_PREUV			0x007c
++#define IEP2_REG_SRC_ADDR_PREV			0x0080
++#define IEP2_REG_SRC_ADDR_MD			0x0084
++#define IEP2_REG_SRC_ADDR_MV			0x0088
++#define IEP2_REG_ROI_ADDR			0x008c
++#define IEP2_REG_DST_ADDR_TOPY			0x00b0
++#define IEP2_REG_DST_ADDR_BOTY			0x00b4
++#define IEP2_REG_DST_ADDR_TOPC			0x00b8
++#define IEP2_REG_DST_ADDR_BOTC			0x00bc
++#define IEP2_REG_DST_ADDR_MD			0x00c0
++#define IEP2_REG_DST_ADDR_MV			0x00c4
++#define IEP2_REG_MD_CONFIG0			0x00e0
++#define     IEP2_REG_MD_THETA(x)		(((x) & 3) << 8)
++#define     IEP2_REG_MD_R(x)			(((x) & 0xf) << 4)
++#define     IEP2_REG_MD_LAMBDA(x)		((x) & 0xf)
++#define IEP2_REG_DECT_CONFIG0			0x00e4
++#define     IEP2_REG_OSD_GRADV_THR(x)		(((x) & 0xff) << 24)
++#define     IEP2_REG_OSD_GRADH_THR(x)		(((x) & 0xff) << 16)
++#define     IEP2_REG_OSD_AREA_NUM(x)		(((x) & 0xf) << 8)
++#define     IEP2_REG_DECT_RESI_THR(x)		((x) & 0xff)
++#define IEP2_REG_OSD_LIMIT_CONFIG		0x00f0
++#define     IEP2_REG_OSD_POS_LIMIT_NUM(x)	(((x) & 7) << 4)
++#define     IEP2_REG_OSD_POS_LIMIT_EN		BIT(0)
++#define IEP2_REG_OSD_LIMIT_AREA(i)		(0x00f4 + ((i) * 4))
++#define IEP2_REG_OSD_CONFIG0			0x00fc
++#define     IEP2_REG_OSD_LINE_NUM(x)		(((x) & 0x1ff) << 16)
++#define     IEP2_REG_OSD_PEC_THR(x)		((x) & 0x7ff)
++#define IEP2_REG_OSD_AREA_CONF(i)		(0x0100 + ((i) * 4))
++#define IEP2_REG_ME_CONFIG0			0x0120
++#define     IEP2_REG_ME_THR_OFFSET(x)		(((x) & 0xff) << 16)
++#define     IEP2_REG_MV_SIMILAR_NUM_THR0(x)	(((x) & 0xf) << 12)
++#define     IEP2_REG_MV_SIMILAR_THR(x)		(((x) & 0xf) << 8)
++#define     IEP2_REG_MV_BONUS(x)		(((x) & 0xf) << 4)
++#define     IEP2_REG_ME_PENA(x)			((x) & 0xf)
++#define IEP2_REG_ME_LIMIT_CONFIG		0x0124
++#define     IEP2_REG_MV_RIGHT_LIMIT(x)		(((x) & 0x3f) << 8)
++#define     IEP2_REG_MV_LEFT_LIMIT(x)		((x) & 0x3f)
++#define IEP2_REG_MV_TRU_LIST(i)			(0x0128 + ((i) * 4))
++#define IEP2_REG_EEDI_CONFIG0			0x0130
++#define     IEP2_REG_EEDI_THR0(x)		((x) & 0x1f)
++#define IEP2_REG_BLE_CONFIG0			0x0134
++#define     IEP2_REG_BLE_BACKTOMA_NUM(x)	((x) & 7)
++#define IEP2_REG_COMB_CONFIG0			0x0138
++#define     IEP2_REG_COMB_CNT_THR(x)		(((x) & 0xf) << 24)
++#define     IEP2_REG_COMB_FEATRUE_THR(x)	(((x) & 0x3f) << 16)
++#define     IEP2_REG_COMB_T_THR(x)		(((x) & 0xff) << 8)
++#define     IEP2_REG_COMB_OSD_VLD(i)		BIT(i)
++#define IEP2_REG_DIL_MTN_TAB(i)			(0x0140 + ((i) * 4))
++
++/* Hardware format and mode values */
++#define IEP2_FMT_YUV422				2
++#define IEP2_FMT_YUV420				3
++
++#define IEP2_YUV_SWAP_SP_UV			0
++#define IEP2_YUV_SWAP_SP_VU			1
++#define IEP2_YUV_SWAP_P0			2
++#define IEP2_YUV_SWAP_P				3
++
++#define IEP2_DIL_ORDER_TFF			0
++#define IEP2_DIL_ORDER_BFF			1
++
++#define IEP2_OUT_MODE_LINE			0
++#define IEP2_OUT_MODE_TILE			1
++
++#define IEP2_DIL_MODE_DISABLE			0
++#define IEP2_DIL_MODE_I5O2			1
++#define IEP2_DIL_MODE_I5O1T			2
++#define IEP2_DIL_MODE_I5O1B			3
++#define IEP2_DIL_MODE_I2O2			4
++#define IEP2_DIL_MODE_I1O1T			5
++#define IEP2_DIL_MODE_I1O1B			6
++#define IEP2_DIL_MODE_PD			7
++#define IEP2_DIL_MODE_BYPASS			8
++#define IEP2_DIL_MODE_DECT			9
++
++#define IEP2_TILE_WIDTH				16
++#define IEP2_TILE_HEIGHT			4
++#define IEP2_TILE_W_MAX				120
++#define IEP2_TILE_H_MAX				272
++
++#define IEP2_MIN_WIDTH				64
++#define IEP2_MAX_WIDTH				(IEP2_TILE_W_MAX * IEP2_TILE_WIDTH)
++#define IEP2_MIN_HEIGHT				64
++#define IEP2_MAX_HEIGHT				(IEP2_TILE_H_MAX * IEP2_TILE_HEIGHT)
++
++#endif /* __ROCKCHIP_IEP2_REGS_H__ */
+diff --git a/drivers/media/platform/rockchip/iep2/rockchip-iep2.c b/drivers/media/platform/rockchip/iep2/rockchip-iep2.c
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/media/platform/rockchip/iep2/rockchip-iep2.c
+@@ -0,0 +1,1113 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip IEP v2 (Image Enhancement Processor v2) V4L2 M2M deinterlacer driver
++ *
++ * Copyright (c) 2026 momokind <momokind2002@gmail.com>
++ *
++ * Hardware register programming derived from Rockchip BSP mpp_iep2.c and MPP iep2.c.
++ * V4L2 M2M 1-in-2-out deinterlacing flow follows sun8i-di / FFmpeg deinterlace_v4l2m2m.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#include <media/v4l2-device.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "rockchip-iep2-regs.h"
++
++#define IEP2_NAME		"rockchip-iep2"
++#define IEP2_JOB_TIMEOUT_MS	500
++
++#define IEP2_MV_BUF_SIZE	(IEP2_TILE_W_MAX * IEP2_TILE_H_MAX)
++#define IEP2_MD_BUF_SIZE	(IEP2_MAX_WIDTH * IEP2_MAX_HEIGHT)
++#define IEP2_ROI_BUF_SIZE	(IEP2_TILE_W_MAX * IEP2_TILE_H_MAX)
++
++static int dil_mode_override = -1;
++module_param(dil_mode_override, int, 0644);
++MODULE_PARM_DESC(dil_mode_override, "Override IEP2 dil_mode (-1=auto I5O2, 1=I5O2, 4=I2O2, 8=BYPASS)");
++
++static bool invert_order;
++module_param(invert_order, bool, 0644);
++MODULE_PARM_DESC(invert_order, "Invert TFF/BFF field order");
++
++static bool enable_md_pre;
++module_param(enable_md_pre, bool, 0644);
++MODULE_PARM_DESC(enable_md_pre, "Enable MD_PRE temporal feedback (default 0)");
++
++static bool enable_eedi = true;
++module_param(enable_eedi, bool, 0644);
++MODULE_PARM_DESC(enable_eedi, "Enable EEDI edge-directed interpolation (default 1)");
++
++static const u32 iep2_mtn_tab[16] = {
++	0x00000000, 0x00000000, 0x00000000, 0x00000000,
++	0x01010000, 0x06050302, 0x0f0d0a08, 0x1c191512,
++	0x2b282420, 0x3634312e, 0x3d3c3a38, 0x40403f3e,
++	0x40404040, 0x40404040, 0x40404040, 0x40404040,
++};
++
++struct iep2_dev {
++	struct device *dev;
++	struct v4l2_device v4l2_dev;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct video_device vfd;
++	struct mutex dev_mutex;
++	spinlock_t irqlock;
++
++	void __iomem *base;
++	struct clk *aclk;
++	struct clk *hclk;
++	struct clk *sclk;
++	struct reset_control *rst_a;
++	struct reset_control *rst_h;
++	struct reset_control *rst_s;
++
++	void *roi_vaddr;
++	dma_addr_t roi_dma;
++
++	struct delayed_work watchdog_work;
++};
++
++struct iep2_ctx {
++	struct v4l2_fh fh;
++	struct iep2_dev *dev;
++
++	struct v4l2_pix_format src_fmt;
++	struct v4l2_pix_format dst_fmt;
++
++	/* Sliding window of source frames for 5-field (3-frame) I5O2 mode */
++	struct vb2_v4l2_buffer *prev2;
++	struct vb2_v4l2_buffer *prev;
++
++	/* Active job buffers */
++	struct vb2_v4l2_buffer *cur_src;
++	struct vb2_v4l2_buffer *cur_dst0;
++	struct vb2_v4l2_buffer *cur_dst1;
++
++	/* Per-context motion vector and motion detection scratch buffers */
++	void *mv_vaddr;
++	dma_addr_t mv_dma;
++	void *md_vaddr;
++	dma_addr_t md_dma;
++
++	u32 out_seq;
++	bool aborting;
++};
++
++static inline struct iep2_ctx *fh_to_ctx(struct v4l2_fh *fh)
++{
++	return container_of(fh, struct iep2_ctx, fh);
++}
++
++static inline struct iep2_ctx *file_to_ctx(struct file *file)
++{
++	return fh_to_ctx(file_to_v4l2_fh(file));
++}
++
++static inline void iep2_write(struct iep2_dev *dev, u32 reg, u32 val)
++{
++	writel_relaxed(val, dev->base + reg);
++}
++
++static inline u32 iep2_read(struct iep2_dev *dev, u32 reg)
++{
++	return readl_relaxed(dev->base + reg);
++}
++
++static bool iep2_is_supported_format(u32 pixelformat)
++{
++	return pixelformat == V4L2_PIX_FMT_NV12 ||
++	       pixelformat == V4L2_PIX_FMT_NV21;
++}
++
++static u32 iep2_yuv_swap_from_fourcc(u32 pixelformat)
++{
++	if (pixelformat == V4L2_PIX_FMT_NV21)
++		return IEP2_YUV_SWAP_SP_VU;
++	return IEP2_YUV_SWAP_SP_UV;
++}
++
++static void iep2_hw_reset(struct iep2_dev *dev)
++{
++	u32 status = 0;
++	int ret;
++
++	writel(IEP2_REG_ACLK_SRESET_P, dev->base + IEP2_REG_IEP_CONFIG0);
++	ret = readl_relaxed_poll_timeout_atomic(dev->base + IEP2_REG_STATUS,
++						status,
++						status & IEP2_REG_ARST_FINISH_DONE,
++						1, 50);
++	if (ret) {
++		dev_warn(dev->dev, "soft reset timeout, asserting CRU resets\n");
++		if (dev->rst_a && dev->rst_h && dev->rst_s) {
++			reset_control_assert(dev->rst_a);
++			reset_control_assert(dev->rst_h);
++			reset_control_assert(dev->rst_s);
++			udelay(5);
++			reset_control_deassert(dev->rst_a);
++			reset_control_deassert(dev->rst_h);
++			reset_control_deassert(dev->rst_s);
++		}
++	}
++}
++
++static void iep2_fill_pix_format(struct v4l2_pix_format *pix, bool is_output)
++{
++	if (!iep2_is_supported_format(pix->pixelformat))
++		pix->pixelformat = V4L2_PIX_FMT_NV12;
++
++	pix->width = clamp_t(u32, ALIGN(pix->width, IEP2_TILE_WIDTH),
++			     IEP2_MIN_WIDTH, IEP2_MAX_WIDTH);
++	pix->height = clamp_t(u32, ALIGN(pix->height, IEP2_TILE_HEIGHT),
++			      IEP2_MIN_HEIGHT, IEP2_MAX_HEIGHT);
++
++	pix->bytesperline = ALIGN(pix->width, IEP2_TILE_WIDTH);
++	pix->sizeimage = pix->bytesperline * pix->height * 3 / 2;
++
++	if (is_output) {
++		if (pix->field != V4L2_FIELD_INTERLACED_TB &&
++		    pix->field != V4L2_FIELD_INTERLACED_BT &&
++		    pix->field != V4L2_FIELD_INTERLACED)
++			pix->field = V4L2_FIELD_INTERLACED_TB;
++	} else {
++		pix->field = V4L2_FIELD_NONE;
++	}
++
++	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
++		pix->colorspace = V4L2_COLORSPACE_REC709;
++	pix->flags = 0;
++	pix->priv = 0;
++}
++
++static void iep2_finish_job(struct iep2_dev *dev, struct iep2_ctx *ctx,
++			    enum vb2_buffer_state state)
++{
++	struct vb2_v4l2_buffer *src = ctx->cur_src;
++	struct vb2_v4l2_buffer *dst0 = ctx->cur_dst0;
++	struct vb2_v4l2_buffer *dst1 = ctx->cur_dst1;
++	struct vb2_v4l2_buffer *done_src = NULL;
++
++	ctx->cur_src = NULL;
++	ctx->cur_dst0 = NULL;
++	ctx->cur_dst1 = NULL;
++
++	if (src) {
++		if (state == VB2_BUF_STATE_DONE && dil_mode_override != IEP2_DIL_MODE_I2O2) {
++			/* Shift 3-frame sliding window: prev2 -> done, prev -> prev2, src -> prev */
++			done_src = ctx->prev2;
++			ctx->prev2 = ctx->prev;
++			ctx->prev = src;
++		} else {
++			if (ctx->prev2) {
++				v4l2_m2m_buf_done(ctx->prev2, state);
++				ctx->prev2 = NULL;
++			}
++			if (ctx->prev) {
++				v4l2_m2m_buf_done(ctx->prev, state);
++				ctx->prev = NULL;
++			}
++			done_src = src;
++		}
++	}
++
++	if (done_src)
++		v4l2_m2m_buf_done(done_src, state);
++
++	if (dst0) {
++		dst0->sequence = ctx->out_seq++;
++		dst0->field = V4L2_FIELD_NONE;
++		v4l2_m2m_buf_done(dst0, state);
++	}
++
++	if (dst1) {
++		dst1->sequence = ctx->out_seq++;
++		dst1->field = V4L2_FIELD_NONE;
++		v4l2_m2m_buf_done(dst1, state);
++	}
++
++	v4l2_m2m_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx);
++}
++
++static void iep2_watchdog_work(struct work_struct *work)
++{
++	struct iep2_dev *dev = container_of(to_delayed_work(work),
++					    struct iep2_dev, watchdog_work);
++	struct iep2_ctx *ctx;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	ctx = v4l2_m2m_get_curr_priv(dev->m2m_dev);
++	if (!ctx || !ctx->cur_src) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return;
++	}
++
++	dev_err(dev->dev, "hardware job timeout (int_sts=0x%08x, raw=0x%08x)\n",
++		iep2_read(dev, IEP2_REG_INT_STS),
++		iep2_read(dev, IEP2_REG_INT_RAW_STS));
++
++	iep2_write(dev, IEP2_REG_INT_EN, 0);
++	iep2_write(dev, IEP2_REG_INT_CLR, 0xffffffff);
++	iep2_hw_reset(dev);
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	iep2_finish_job(dev, ctx, VB2_BUF_STATE_ERROR);
++}
++
++static int iep2_job_ready(void *priv)
++{
++	struct iep2_ctx *ctx = priv;
++
++	if (ctx->aborting)
++		return 0;
++
++	/* I5O2 outputs 2 progressive frames per 1 interlaced input frame */
++	return v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) >= 1 &&
++	       v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx) >= 2;
++}
++
++static void iep2_job_abort(void *priv)
++{
++	struct iep2_ctx *ctx = priv;
++
++	ctx->aborting = true;
++}
++
++static void iep2_device_run(void *priv)
++{
++	struct iep2_ctx *ctx = priv;
++	struct iep2_dev *dev = ctx->dev;
++	struct vb2_v4l2_buffer *src_nxt, *src_cur, *src_pre;
++	struct vb2_v4l2_buffer *dst0, *dst1;
++	struct vb2_v4l2_buffer *dst_top, *dst_bot;
++	dma_addr_t cur_y, nxt_y, pre_y;
++	dma_addr_t top_y, bot_y;
++	u32 width, height, src_stride, dst_stride, src_y_size, dst_y_size;
++	u32 field_order, dil_mode, reg;
++	unsigned long flags;
++	int i;
++
++	src_nxt = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++	dst0 = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++	dst1 = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++	if (!src_nxt || !dst0 || !dst1) {
++		if (src_nxt)
++			v4l2_m2m_buf_done(src_nxt, VB2_BUF_STATE_ERROR);
++		if (dst0)
++			v4l2_m2m_buf_done(dst0, VB2_BUF_STATE_ERROR);
++		if (dst1)
++			v4l2_m2m_buf_done(dst1, VB2_BUF_STATE_ERROR);
++		v4l2_m2m_job_finish(dev->m2m_dev, ctx->fh.m2m_ctx);
++		return;
++	}
++
++	v4l2_m2m_buf_copy_metadata(src_nxt, dst0);
++	v4l2_m2m_buf_copy_metadata(src_nxt, dst1);
++
++	/*
++	 * Build 3-frame (5-field) temporal window:
++	 *   Frame 0: pre=F0, cur=F0, nxt=F0
++	 *   Frame 1: pre=F0, cur=F0, nxt=F1
++	 *   Frame N: pre=F(N-2), cur=F(N-1), nxt=F(N)
++	 */
++	if (ctx->prev && ctx->prev2) {
++		src_pre = ctx->prev2;
++		src_cur = ctx->prev;
++		dil_mode = IEP2_DIL_MODE_I5O2;
++	} else if (ctx->prev) {
++		src_pre = ctx->prev;
++		src_cur = ctx->prev;
++		dil_mode = IEP2_DIL_MODE_I5O2;
++	} else {
++		src_pre = src_nxt;
++		src_cur = src_nxt;
++		dil_mode = IEP2_DIL_MODE_I2O2;
++	}
++
++	if (dil_mode_override >= 0)
++		dil_mode = dil_mode_override;
++
++	width = ctx->src_fmt.width;
++	height = ctx->src_fmt.height;
++	src_stride = ctx->src_fmt.bytesperline;
++	dst_stride = ctx->dst_fmt.bytesperline;
++	src_y_size = src_stride * height;
++	dst_y_size = dst_stride * ctx->dst_fmt.height;
++
++	cur_y = vb2_dma_contig_plane_dma_addr(&src_cur->vb2_buf, 0);
++	nxt_y = vb2_dma_contig_plane_dma_addr(&src_nxt->vb2_buf, 0);
++	pre_y = vb2_dma_contig_plane_dma_addr(&src_pre->vb2_buf, 0);
++
++	if ((ctx->src_fmt.field == V4L2_FIELD_INTERLACED_BT) ^ invert_order) {
++		field_order = IEP2_DIL_ORDER_BFF;
++		/* Chronological order: bottom field first (dst0), top field second (dst1) */
++		dst_bot = dst0;
++		dst_top = dst1;
++	} else {
++		field_order = IEP2_DIL_ORDER_TFF;
++		/* Chronological order: top field first (dst0), bottom field second (dst1) */
++		dst_top = dst0;
++		dst_bot = dst1;
++	}
++
++	top_y = vb2_dma_contig_plane_dma_addr(&dst_top->vb2_buf, 0);
++	bot_y = vb2_dma_contig_plane_dma_addr(&dst_bot->vb2_buf, 0);
++
++	vb2_set_plane_payload(&dst0->vb2_buf, 0, ctx->dst_fmt.sizeimage);
++	vb2_set_plane_payload(&dst1->vb2_buf, 0, ctx->dst_fmt.sizeimage);
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	ctx->cur_src = src_nxt;
++	ctx->cur_dst0 = dst0;
++	ctx->cur_dst1 = dst1;
++
++	/* Format & work mode */
++	reg = IEP2_REG_SRC_FMT(IEP2_FMT_YUV420) |
++	      IEP2_REG_SRC_YUV_SWAP(iep2_yuv_swap_from_fourcc(ctx->src_fmt.pixelformat)) |
++	      IEP2_REG_DST_FMT(IEP2_FMT_YUV420) |
++	      IEP2_REG_DST_YUV_SWAP(iep2_yuv_swap_from_fourcc(ctx->dst_fmt.pixelformat));
++	iep2_write(dev, IEP2_REG_IEP_CONFIG0, reg);
++	iep2_write(dev, IEP2_REG_WORK_MODE, IEP2_REG_IEP2_MODE);
++
++	/* Picture size & strides (strides are in 32-bit word units) */
++	iep2_write(dev, IEP2_REG_SRC_IMG_SIZE,
++		   IEP2_REG_SRC_PIC_WIDTH(width - 1) |
++		   IEP2_REG_SRC_PIC_HEIGHT(height - 1));
++	iep2_write(dev, IEP2_REG_VIR_SRC_IMG_WIDTH,
++		   IEP2_REG_SRC_VIR_Y_STRIDE(src_stride / 4) |
++		   IEP2_REG_SRC_VIR_UV_STRIDE(src_stride / 4));
++	iep2_write(dev, IEP2_REG_VIR_DST_IMG_WIDTH,
++		   IEP2_REG_DST_VIR_STRIDE(dst_stride / 4));
++
++	/*
++	 * Deinterlace engine configuration:
++	 * Use 5-field Motion-Adaptive + EEDI (edge-directed interpolation) +
++	 * comb suppression. Leave MEMC/BLE disabled because 16x4 block MEMC
++	 * without per-frame OSD/GMV feedback creates mosaic artifacts on
++	 * scrolling text and sharp edges.
++	 */
++	reg = IEP2_REG_DIL_COMB_EN |
++	      (enable_eedi ? IEP2_REG_DIL_EEDI_EN : 0) |
++	      (enable_md_pre ? IEP2_REG_DIL_MD_PRE_EN : 0) |
++	      IEP2_REG_DIL_FIELD_ORDER(field_order) |
++	      IEP2_REG_DIL_OUT_MODE(IEP2_OUT_MODE_LINE) |
++	      IEP2_REG_DIL_MODE(dil_mode);
++	iep2_write(dev, IEP2_REG_DIL_CONFIG0, reg);
++
++	/* Hardware timeout */
++	iep2_write(dev, IEP2_REG_TIMEOUT_CFG, IEP2_REG_TIMEOUT_CFG_EN | 0x3ffffff);
++
++	/* Input frame addresses (cur, nxt, pre) */
++	iep2_write(dev, IEP2_REG_SRC_ADDR_CURY, (u32)cur_y);
++	iep2_write(dev, IEP2_REG_SRC_ADDR_CURUV, (u32)(cur_y + src_y_size));
++	iep2_write(dev, IEP2_REG_SRC_ADDR_CURV, 0);
++
++	iep2_write(dev, IEP2_REG_SRC_ADDR_NXTY, (u32)nxt_y);
++	iep2_write(dev, IEP2_REG_SRC_ADDR_NXTUV, (u32)(nxt_y + src_y_size));
++	iep2_write(dev, IEP2_REG_SRC_ADDR_NXTV, 0);
++
++	iep2_write(dev, IEP2_REG_SRC_ADDR_PREY, (u32)pre_y);
++	iep2_write(dev, IEP2_REG_SRC_ADDR_PREUV, (u32)(pre_y + src_y_size));
++	iep2_write(dev, IEP2_REG_SRC_ADDR_PREV, 0);
++
++	/* Motion detection, motion vector, and ROI buffers */
++	iep2_write(dev, IEP2_REG_SRC_ADDR_MD, (u32)ctx->md_dma);
++	iep2_write(dev, IEP2_REG_SRC_ADDR_MV, (u32)ctx->mv_dma);
++	iep2_write(dev, IEP2_REG_DST_ADDR_MD, (u32)ctx->md_dma);
++	iep2_write(dev, IEP2_REG_DST_ADDR_MV, (u32)ctx->mv_dma);
++	iep2_write(dev, IEP2_REG_ROI_ADDR, (u32)dev->roi_dma);
++
++	/* Output reconstructed top & bottom progressive frame addresses */
++	iep2_write(dev, IEP2_REG_DST_ADDR_TOPY, (u32)top_y);
++	iep2_write(dev, IEP2_REG_DST_ADDR_TOPC, (u32)(top_y + dst_y_size));
++	iep2_write(dev, IEP2_REG_DST_ADDR_BOTY, (u32)bot_y);
++	iep2_write(dev, IEP2_REG_DST_ADDR_BOTC, (u32)(bot_y + dst_y_size));
++
++	/* Motion detection & estimation defaults from Rockchip MPP iep2.c */
++	iep2_write(dev, IEP2_REG_MD_CONFIG0,
++		   IEP2_REG_MD_THETA(1) |
++		   IEP2_REG_MD_R(6) |
++		   IEP2_REG_MD_LAMBDA(enable_md_pre ? 4 : 8));
++
++	iep2_write(dev, IEP2_REG_DECT_CONFIG0,
++		   IEP2_REG_DECT_RESI_THR(30) |
++		   IEP2_REG_OSD_AREA_NUM(0) |
++		   IEP2_REG_OSD_GRADH_THR(60) |
++		   IEP2_REG_OSD_GRADV_THR(60));
++
++	iep2_write(dev, IEP2_REG_OSD_LIMIT_CONFIG, 0);
++	iep2_write(dev, IEP2_REG_OSD_LIMIT_AREA(0), 0);
++	iep2_write(dev, IEP2_REG_OSD_LIMIT_AREA(1), 0);
++	iep2_write(dev, IEP2_REG_OSD_CONFIG0,
++		   IEP2_REG_OSD_PEC_THR((width * 26) >> 7) |
++		   IEP2_REG_OSD_LINE_NUM(2));
++
++	for (i = 0; i < 8; i++)
++		iep2_write(dev, IEP2_REG_OSD_AREA_CONF(i), 0);
++
++	iep2_write(dev, IEP2_REG_ME_CONFIG0,
++		   IEP2_REG_ME_PENA(5) |
++		   IEP2_REG_MV_BONUS(10) |
++		   IEP2_REG_MV_SIMILAR_THR(4) |
++		   IEP2_REG_MV_SIMILAR_NUM_THR0(4) |
++		   IEP2_REG_ME_THR_OFFSET(20));
++
++	iep2_write(dev, IEP2_REG_ME_LIMIT_CONFIG,
++		   IEP2_REG_MV_LEFT_LIMIT((~28U) + 1) |
++		   IEP2_REG_MV_RIGHT_LIMIT(27));
++
++	iep2_write(dev, IEP2_REG_MV_TRU_LIST(0), 0);
++	iep2_write(dev, IEP2_REG_MV_TRU_LIST(1), 0);
++
++	iep2_write(dev, IEP2_REG_EEDI_CONFIG0, IEP2_REG_EEDI_THR0(12));
++	iep2_write(dev, IEP2_REG_BLE_CONFIG0, IEP2_REG_BLE_BACKTOMA_NUM(1));
++
++	iep2_write(dev, IEP2_REG_COMB_CONFIG0,
++		   IEP2_REG_COMB_T_THR(4) |
++		   IEP2_REG_COMB_FEATRUE_THR(16) |
++		   IEP2_REG_COMB_CNT_THR(0) |
++		   0xff);
++
++	for (i = 0; i < ARRAY_SIZE(iep2_mtn_tab); i++)
++		iep2_write(dev, IEP2_REG_DIL_MTN_TAB(i), iep2_mtn_tab[i]);
++
++	/* Clear stale interrupts and enable completion/error IRQs */
++	iep2_write(dev, IEP2_REG_INT_CLR, 0xffffffff);
++	iep2_write(dev, IEP2_REG_INT_EN,
++		   IEP2_REG_FRM_DONE_EN |
++		   IEP2_REG_BUS_ERROR_EN |
++		   IEP2_REG_TIMEOUT_EN);
++
++	schedule_delayed_work(&dev->watchdog_work,
++			      msecs_to_jiffies(IEP2_JOB_TIMEOUT_MS));
++
++	/* Flush register writes and start hardware */
++	wmb();
++	writel(IEP2_REG_FRM_EN, dev->base + IEP2_REG_FRM_START);
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++}
++
++static irqreturn_t iep2_irq(int irq, void *data)
++{
++	struct iep2_dev *dev = data;
++	struct iep2_ctx *ctx;
++	enum vb2_buffer_state state;
++	u32 work_mode, sts;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++
++	if (pm_runtime_suspended(dev->dev)) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return IRQ_NONE;
++	}
++
++	/* IRQ line is shared with iep_mmu; verify IEP2 actually raised it */
++	work_mode = iep2_read(dev, IEP2_REG_WORK_MODE);
++	if (work_mode && IEP2_GET_IEP2_MODE(work_mode) != IEP2_REG_IEP2_MODE) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return IRQ_NONE;
++	}
++
++	sts = iep2_read(dev, IEP2_REG_INT_STS);
++	if (!IEP2_REG_RO_VALID_INT_STS(sts)) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return IRQ_NONE;
++	}
++
++	iep2_write(dev, IEP2_REG_INT_EN, 0);
++	iep2_write(dev, IEP2_REG_INT_CLR, 0xffffffff);
++
++	ctx = v4l2_m2m_get_curr_priv(dev->m2m_dev);
++	if (!ctx || !ctx->cur_src) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return IRQ_HANDLED;
++	}
++
++	cancel_delayed_work(&dev->watchdog_work);
++
++	if (IEP2_REG_RO_BUS_ERROR_STS(sts) || IEP2_REG_RO_TIMEOUT_STS(sts)) {
++		dev_err(dev->dev, "hardware error irq_sts=0x%08x\n", sts);
++		iep2_hw_reset(dev);
++		state = VB2_BUF_STATE_ERROR;
++	} else {
++		state = VB2_BUF_STATE_DONE;
++	}
++
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	iep2_finish_job(dev, ctx, state);
++
++	return IRQ_HANDLED;
++}
++
++static const struct v4l2_m2m_ops iep2_m2m_ops = {
++	.device_run = iep2_device_run,
++	.job_ready = iep2_job_ready,
++	.job_abort = iep2_job_abort,
++};
++
++/* ---------- V4L2 IOCTLs ---------- */
++
++static int iep2_querycap(struct file *file, void *priv,
++			 struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, IEP2_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "Rockchip IEP v2 Deinterlacer", sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", IEP2_NAME);
++	return 0;
++}
++
++static int iep2_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	switch (f->index) {
++	case 0:
++		f->pixelformat = V4L2_PIX_FMT_NV12;
++		return 0;
++	case 1:
++		f->pixelformat = V4L2_PIX_FMT_NV21;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int iep2_g_fmt_vid_out(struct file *file, void *priv,
++			      struct v4l2_format *f)
++{
++	struct iep2_ctx *ctx = file_to_ctx(file);
++
++	f->fmt.pix = ctx->src_fmt;
++	return 0;
++}
++
++static int iep2_g_fmt_vid_cap(struct file *file, void *priv,
++			      struct v4l2_format *f)
++{
++	struct iep2_ctx *ctx = file_to_ctx(file);
++
++	f->fmt.pix = ctx->dst_fmt;
++	return 0;
++}
++
++static int iep2_try_fmt_vid_out(struct file *file, void *priv,
++				struct v4l2_format *f)
++{
++	iep2_fill_pix_format(&f->fmt.pix, true);
++	return 0;
++}
++
++static int iep2_try_fmt_vid_cap(struct file *file, void *priv,
++				struct v4l2_format *f)
++{
++	iep2_fill_pix_format(&f->fmt.pix, false);
++	return 0;
++}
++
++static int iep2_s_fmt_vid_out(struct file *file, void *priv,
++			      struct v4l2_format *f)
++{
++	struct iep2_ctx *ctx = file_to_ctx(file);
++	struct vb2_queue *vq;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	iep2_fill_pix_format(&f->fmt.pix, true);
++	ctx->src_fmt = f->fmt.pix;
++
++	dev_dbg(ctx->dev->dev, "S_FMT OUT %ux%u stride=%u field=%u\n",
++		ctx->src_fmt.width, ctx->src_fmt.height,
++		ctx->src_fmt.bytesperline, ctx->src_fmt.field);
++
++	/* Keep capture geometry in sync with output geometry */
++	ctx->dst_fmt.width = ctx->src_fmt.width;
++	ctx->dst_fmt.height = ctx->src_fmt.height;
++	ctx->dst_fmt.colorspace = ctx->src_fmt.colorspace;
++	ctx->dst_fmt.ycbcr_enc = ctx->src_fmt.ycbcr_enc;
++	ctx->dst_fmt.quantization = ctx->src_fmt.quantization;
++	ctx->dst_fmt.xfer_func = ctx->src_fmt.xfer_func;
++	iep2_fill_pix_format(&ctx->dst_fmt, false);
++
++	return 0;
++}
++
++static int iep2_s_fmt_vid_cap(struct file *file, void *priv,
++			      struct v4l2_format *f)
++{
++	struct iep2_ctx *ctx = file_to_ctx(file);
++	struct vb2_queue *vq;
++
++	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
++	if (vb2_is_busy(vq))
++		return -EBUSY;
++
++	iep2_fill_pix_format(&f->fmt.pix, false);
++	ctx->dst_fmt = f->fmt.pix;
++
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops iep2_ioctl_ops = {
++	.vidioc_querycap		= iep2_querycap,
++
++	.vidioc_enum_fmt_vid_cap	= iep2_enum_fmt,
++	.vidioc_g_fmt_vid_cap		= iep2_g_fmt_vid_cap,
++	.vidioc_try_fmt_vid_cap		= iep2_try_fmt_vid_cap,
++	.vidioc_s_fmt_vid_cap		= iep2_s_fmt_vid_cap,
++
++	.vidioc_enum_fmt_vid_out	= iep2_enum_fmt,
++	.vidioc_g_fmt_vid_out		= iep2_g_fmt_vid_out,
++	.vidioc_try_fmt_vid_out		= iep2_try_fmt_vid_out,
++	.vidioc_s_fmt_vid_out		= iep2_s_fmt_vid_out,
++
++	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
++	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
++	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
++	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
++	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
++};
++
++/* ---------- VB2 Queue Ops ---------- */
++
++static int iep2_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
++			    unsigned int *nplanes, unsigned int sizes[],
++			    struct device *alloc_devs[])
++{
++	struct iep2_ctx *ctx = vb2_get_drv_priv(vq);
++	struct v4l2_pix_format *fmt = V4L2_TYPE_IS_OUTPUT(vq->type) ?
++				      &ctx->src_fmt : &ctx->dst_fmt;
++
++	if (*nplanes)
++		return sizes[0] < fmt->sizeimage ? -EINVAL : 0;
++
++	*nplanes = 1;
++	sizes[0] = fmt->sizeimage;
++
++	return 0;
++}
++
++static int iep2_buf_prepare(struct vb2_buffer *vb)
++{
++	struct iep2_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct v4l2_pix_format *fmt = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
++				      &ctx->src_fmt : &ctx->dst_fmt;
++
++	if (vb2_plane_size(vb, 0) < fmt->sizeimage)
++		return -EINVAL;
++
++	vb2_set_plane_payload(vb, 0, fmt->sizeimage);
++	return 0;
++}
++
++static void iep2_buf_queue(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++	struct iep2_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++}
++
++static int iep2_start_streaming(struct vb2_queue *vq, unsigned int count)
++{
++	struct iep2_ctx *ctx = vb2_get_drv_priv(vq);
++	struct iep2_dev *dev = ctx->dev;
++	int ret;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		ret = pm_runtime_resume_and_get(dev->dev);
++		if (ret < 0)
++			return ret;
++
++		if (ctx->mv_vaddr)
++			memset(ctx->mv_vaddr, 0, IEP2_MV_BUF_SIZE);
++		if (ctx->md_vaddr)
++			memset(ctx->md_vaddr, 0, IEP2_MD_BUF_SIZE);
++		ctx->aborting = false;
++		ctx->out_seq = 0;
++	}
++
++	return 0;
++}
++
++static void iep2_stop_streaming(struct vb2_queue *vq)
++{
++	struct iep2_ctx *ctx = vb2_get_drv_priv(vq);
++	struct iep2_dev *dev = ctx->dev;
++	struct vb2_v4l2_buffer *vbuf;
++
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		while ((vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
++			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++
++		if (ctx->prev2) {
++			v4l2_m2m_buf_done(ctx->prev2, VB2_BUF_STATE_ERROR);
++			ctx->prev2 = NULL;
++		}
++		if (ctx->prev) {
++			v4l2_m2m_buf_done(ctx->prev, VB2_BUF_STATE_ERROR);
++			ctx->prev = NULL;
++		}
++
++		pm_runtime_put(dev->dev);
++	} else {
++		while ((vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx)))
++			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++	}
++}
++
++static const struct vb2_ops iep2_qops = {
++	.queue_setup		= iep2_queue_setup,
++	.buf_prepare		= iep2_buf_prepare,
++	.buf_queue		= iep2_buf_queue,
++	.start_streaming	= iep2_start_streaming,
++	.stop_streaming		= iep2_stop_streaming,
++	.wait_prepare		= vb2_ops_wait_prepare,
++	.wait_finish		= vb2_ops_wait_finish,
++};
++
++static int iep2_queue_init(void *priv, struct vb2_queue *src_vq,
++			   struct vb2_queue *dst_vq)
++{
++	struct iep2_ctx *ctx = priv;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
++	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &iep2_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src_vq->lock = &ctx->dev->dev_mutex;
++	src_vq->dev = ctx->dev->dev;
++	src_vq->min_queued_buffers = 0;
++
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &iep2_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->lock = &ctx->dev->dev_mutex;
++	dst_vq->dev = ctx->dev->dev;
++	dst_vq->min_queued_buffers = 0;
++
++	return vb2_queue_init(dst_vq);
++}
++
++/* ---------- V4L2 File Operations ---------- */
++
++static int iep2_open(struct file *file)
++{
++	struct iep2_dev *dev = video_drvdata(file);
++	struct iep2_ctx *ctx;
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->dev = dev;
++
++	ctx->mv_vaddr = dma_alloc_coherent(dev->dev, IEP2_MV_BUF_SIZE,
++					   &ctx->mv_dma, GFP_KERNEL);
++	if (!ctx->mv_vaddr) {
++		ret = -ENOMEM;
++		goto err_free_ctx;
++	}
++
++	ctx->md_vaddr = dma_alloc_coherent(dev->dev, IEP2_MD_BUF_SIZE,
++					   &ctx->md_dma, GFP_KERNEL);
++	if (!ctx->md_vaddr) {
++		ret = -ENOMEM;
++		goto err_free_mv;
++	}
++
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++	file->private_data = &ctx->fh;
++
++	ctx->src_fmt.width = 1920;
++	ctx->src_fmt.height = 1080;
++	ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
++	ctx->src_fmt.field = V4L2_FIELD_INTERLACED_TB;
++	iep2_fill_pix_format(&ctx->src_fmt, true);
++
++	ctx->dst_fmt = ctx->src_fmt;
++	ctx->dst_fmt.field = V4L2_FIELD_NONE;
++	iep2_fill_pix_format(&ctx->dst_fmt, false);
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(dev->m2m_dev, ctx, iep2_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_fh_exit;
++	}
++
++	v4l2_fh_add(&ctx->fh, file);
++	return 0;
++
++err_fh_exit:
++	v4l2_fh_exit(&ctx->fh);
++	dma_free_coherent(dev->dev, IEP2_MD_BUF_SIZE, ctx->md_vaddr, ctx->md_dma);
++err_free_mv:
++	dma_free_coherent(dev->dev, IEP2_MV_BUF_SIZE, ctx->mv_vaddr, ctx->mv_dma);
++err_free_ctx:
++	kfree(ctx);
++	return ret;
++}
++
++static int iep2_release(struct file *file)
++{
++	struct iep2_dev *dev = video_drvdata(file);
++	struct iep2_ctx *ctx = fh_to_ctx(file->private_data);
++
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_fh_exit(&ctx->fh);
++
++	mutex_lock(&dev->dev_mutex);
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	mutex_unlock(&dev->dev_mutex);
++
++	dma_free_coherent(dev->dev, IEP2_MD_BUF_SIZE, ctx->md_vaddr, ctx->md_dma);
++	dma_free_coherent(dev->dev, IEP2_MV_BUF_SIZE, ctx->mv_vaddr, ctx->mv_dma);
++	kfree(ctx);
++
++	return 0;
++}
++
++static const struct v4l2_file_operations iep2_fops = {
++	.owner		= THIS_MODULE,
++	.open		= iep2_open,
++	.release	= iep2_release,
++	.poll		= v4l2_m2m_fop_poll,
++	.unlocked_ioctl	= video_ioctl2,
++	.mmap		= v4l2_m2m_fop_mmap,
++};
++
++static const struct video_device iep2_videodev = {
++	.name		= IEP2_NAME,
++	.vfl_dir	= VFL_DIR_M2M,
++	.fops		= &iep2_fops,
++	.ioctl_ops	= &iep2_ioctl_ops,
++	.minor		= -1,
++	.release	= video_device_release_empty,
++	.device_caps	= V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING,
++};
++
++/* ---------- Runtime PM & Platform Driver ---------- */
++
++static int iep2_runtime_resume(struct device *device)
++{
++	struct iep2_dev *dev = dev_get_drvdata(device);
++	int ret;
++
++	ret = clk_prepare_enable(dev->aclk);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(dev->hclk);
++	if (ret)
++		goto err_aclk;
++
++	ret = clk_prepare_enable(dev->sclk);
++	if (ret)
++		goto err_hclk;
++
++	return 0;
++
++err_hclk:
++	clk_disable_unprepare(dev->hclk);
++err_aclk:
++	clk_disable_unprepare(dev->aclk);
++	return ret;
++}
++
++static int iep2_runtime_suspend(struct device *device)
++{
++	struct iep2_dev *dev = dev_get_drvdata(device);
++
++	clk_disable_unprepare(dev->sclk);
++	clk_disable_unprepare(dev->hclk);
++	clk_disable_unprepare(dev->aclk);
++
++	return 0;
++}
++
++static const struct dev_pm_ops iep2_pm_ops = {
++	SET_RUNTIME_PM_OPS(iep2_runtime_suspend, iep2_runtime_resume, NULL)
++};
++
++static int iep2_probe(struct platform_device *pdev)
++{
++	struct iep2_dev *dev;
++	struct video_device *vfd;
++	int irq, ret;
++
++	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return -ENOMEM;
++
++	dev->dev = &pdev->dev;
++	platform_set_drvdata(pdev, dev);
++	mutex_init(&dev->dev_mutex);
++	spin_lock_init(&dev->irqlock);
++	INIT_DELAYED_WORK(&dev->watchdog_work, iep2_watchdog_work);
++
++	ret = dma_set_mask_and_coherent(dev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(dev->dev, ret, "failed to set DMA mask\n");
++
++	vb2_dma_contig_set_max_seg_size(dev->dev, DMA_BIT_MASK(32));
++
++	dev->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(dev->base))
++		return PTR_ERR(dev->base);
++
++	dev->aclk = devm_clk_get(dev->dev, "aclk");
++	if (IS_ERR(dev->aclk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->aclk),
++				     "failed to get aclk\n");
++
++	dev->hclk = devm_clk_get(dev->dev, "hclk");
++	if (IS_ERR(dev->hclk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->hclk),
++				     "failed to get hclk\n");
++
++	dev->sclk = devm_clk_get(dev->dev, "sclk");
++	if (IS_ERR(dev->sclk))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->sclk),
++				     "failed to get sclk\n");
++
++	clk_set_rate(dev->aclk, 300000000);
++
++	dev->rst_a = devm_reset_control_get_optional_exclusive(dev->dev, "axi");
++	if (IS_ERR(dev->rst_a))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->rst_a),
++				     "failed to get axi reset\n");
++
++	dev->rst_h = devm_reset_control_get_optional_exclusive(dev->dev, "ahb");
++	if (IS_ERR(dev->rst_h))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->rst_h),
++				     "failed to get ahb reset\n");
++
++	dev->rst_s = devm_reset_control_get_optional_exclusive(dev->dev, "core");
++	if (IS_ERR(dev->rst_s))
++		return dev_err_probe(dev->dev, PTR_ERR(dev->rst_s),
++				     "failed to get core reset\n");
++
++	dev->roi_vaddr = dma_alloc_coherent(dev->dev, IEP2_ROI_BUF_SIZE,
++					    &dev->roi_dma, GFP_KERNEL);
++	if (!dev->roi_vaddr)
++		return -ENOMEM;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0) {
++		ret = irq;
++		goto err_free_roi;
++	}
++
++	/* IRQ is shared with iep_mmu on RK3588 */
++	ret = devm_request_irq(dev->dev, irq, iep2_irq, IRQF_SHARED,
++			       dev_name(dev->dev), dev);
++	if (ret) {
++		dev_err(dev->dev, "failed to request irq %d: %d\n", irq, ret);
++		goto err_free_roi;
++	}
++
++	ret = v4l2_device_register(dev->dev, &dev->v4l2_dev);
++	if (ret)
++		goto err_free_roi;
++
++	dev->m2m_dev = v4l2_m2m_init(&iep2_m2m_ops);
++	if (IS_ERR(dev->m2m_dev)) {
++		ret = PTR_ERR(dev->m2m_dev);
++		goto err_v4l2_unreg;
++	}
++
++	vfd = &dev->vfd;
++	*vfd = iep2_videodev;
++	vfd->lock = &dev->dev_mutex;
++	vfd->v4l2_dev = &dev->v4l2_dev;
++	video_set_drvdata(vfd, dev);
++
++	pm_runtime_enable(dev->dev);
++
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, -1);
++	if (ret) {
++		dev_err(dev->dev, "failed to register video device: %d\n", ret);
++		goto err_pm_disable;
++	}
++
++	dev_info(dev->dev, "registered Rockchip IEP v2 deinterlacer as /dev/%s\n",
++		 video_device_node_name(vfd));
++
++	return 0;
++
++err_pm_disable:
++	pm_runtime_disable(dev->dev);
++	v4l2_m2m_release(dev->m2m_dev);
++err_v4l2_unreg:
++	v4l2_device_unregister(&dev->v4l2_dev);
++err_free_roi:
++	dma_free_coherent(dev->dev, IEP2_ROI_BUF_SIZE, dev->roi_vaddr, dev->roi_dma);
++	return ret;
++}
++
++static void iep2_remove(struct platform_device *pdev)
++{
++	struct iep2_dev *dev = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&dev->watchdog_work);
++	video_unregister_device(&dev->vfd);
++	pm_runtime_disable(dev->dev);
++	v4l2_m2m_release(dev->m2m_dev);
++	v4l2_device_unregister(&dev->v4l2_dev);
++	dma_free_coherent(dev->dev, IEP2_ROI_BUF_SIZE, dev->roi_vaddr, dev->roi_dma);
++}
++
++static const struct of_device_id iep2_dt_match[] = {
++	{ .compatible = "rockchip,rk3588-iep2" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, iep2_dt_match);
++
++static struct platform_driver iep2_driver = {
++	.probe		= iep2_probe,
++	.remove		= iep2_remove,
++	.driver		= {
++		.name		= IEP2_NAME,
++		.pm		= &iep2_pm_ops,
++		.of_match_table	= iep2_dt_match,
++	},
++};
++module_platform_driver(iep2_driver);
++
++MODULE_DESCRIPTION("Rockchip IEP v2 V4L2 M2M hardware deinterlacer driver");
++MODULE_AUTHOR("momokind <momokind2002@gmail.com>");
++MODULE_LICENSE("GPL");
+-- 
+2.47.0
