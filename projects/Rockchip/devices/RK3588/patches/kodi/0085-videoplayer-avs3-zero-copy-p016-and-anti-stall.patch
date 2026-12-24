@@ -1,0 +1,345 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] videoplayer: AVS3 zero-copy P016 GLES, dynamic skip_loop_filter, and anti-stall
+
+Port flhs0606/LibreELEC-Hades (Hades-F1.3.2.9) AVS3 playback optimizations to RK3588:
+- Enable AV_PIX_FMT_P016 in CProcessInfoGBM, CBaseRenderer (SHADER_NV12_RRG), and
+  CLinuxRendererGLES (GL_R16_EXT / GL_RG16_EXT direct upload), with low-10-bit
+  colorBits scaling from avctx->bits_per_raw_sample.
+- Propagate dynamic skip_loop_filter on DVD_CODEC_CTRL_HURRY / DVD_CODEC_CTRL_DROP_ANY.
+- Add audio-starving anti-stall keyframe resync in CVideoPlayer so lagging SW decode
+  does not starve audio and trigger repeated FlushBuffers rebuffering loops.
+- Allow dropping very-late frames when container framerate is known and drop stale
+  frames in OutputPicture when the render buffer pool is full.
+
+--- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
++++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+@@ -47,6 +47,7 @@
+     //! its presentation time, in DVD_TIME_BASE units like pts (double, so that the two layers'
+     //! times of a picture convert to the same value the same way)
+     double elPts{DVD_NOPTS_VALUE};
++    bool keyFrame{false};
+   };
+ 
+ #ifdef __cplusplus
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -1767,6 +1767,7 @@
+                                      });
+           }
+ #endif
++          pPacket->keyFrame = (m_pkt.pkt.flags & AV_PKT_FLAG_KEY) != 0;
+           CDVDDemuxUtils::StoreSideData(pPacket, &m_pkt.pkt);
+ 
+           CDVDInputStream::IDisplayTime* inputStream = m_pInput->GetIDisplayTime();
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1104,6 +1104,12 @@
+   pVideoPicture->color_space = m_pCodecContext->colorspace == AVCOL_SPC_UNSPECIFIED ? m_hints.colorSpace : m_pCodecContext->colorspace;
+   const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(pVideoPicture->pixelFormat);
+   pVideoPicture->colorBits = desc ? desc->comp[0].depth : 8;
++  // Low-bit 10-bit semi-planar AVS3 frames are carried zero-copy as AV_PIX_FMT_P016
++  // with bits_per_raw_sample set to 10 by libuavs3d.
++  if (m_pCodecContext->codec_id == AV_CODEC_ID_AVS3 &&
++      pVideoPicture->pixelFormat == AV_PIX_FMT_P016 && m_pCodecContext->bits_per_raw_sample > 8 &&
++      m_pCodecContext->bits_per_raw_sample < 16)
++    pVideoPicture->colorBits = m_pCodecContext->bits_per_raw_sample;
+ 
+   if (m_pCodecContext->color_range == AVCOL_RANGE_JPEG ||
+     m_pCodecContext->pix_fmt == AV_PIX_FMT_YUVJ420P)
+@@ -1539,6 +1545,12 @@
+     {
+       m_pCodecContext->skip_frame = AVDISCARD_NONREF;
+       m_pCodecContext->skip_idct = AVDISCARD_NONREF;
++      m_pCodecContext->skip_loop_filter = AVDISCARD_ALL;
++    }
++    else if (flags & DVD_CODEC_CTRL_HURRY)
++    {
++      m_pCodecContext->skip_frame = AVDISCARD_DEFAULT;
++      m_pCodecContext->skip_idct = AVDISCARD_DEFAULT;
+       m_pCodecContext->skip_loop_filter = AVDISCARD_NONREF;
+     }
+     else
+--- a/xbmc/cores/VideoPlayer/Process/gbm/ProcessInfoGBM.cpp
++++ b/xbmc/cores/VideoPlayer/Process/gbm/ProcessInfoGBM.cpp
+@@ -72,6 +72,7 @@
+   if (CGLExtensions::IsExtensionSupported(CGLExtensions::EXT_texture_norm16))
+ #endif
+   {
++    formats.push_back(AV_PIX_FMT_P016);
+     formats.push_back(AV_PIX_FMT_YUV420P9);
+     formats.push_back(AV_PIX_FMT_YUV420P10);
+     formats.push_back(AV_PIX_FMT_YUV420P12);
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1534,6 +1534,8 @@
+   m_offset_pts = 0;
+   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
++  m_videoSawKeyframe = false;
++  m_waitVideoKeyframe = false;
+ 
+   IPlayerCallback *cb = &m_callback;
+   CFileItem fileItem = m_item;
+@@ -1795,10 +1797,20 @@
+     }
+ 
+     // if the queues are full, no need to read more
+-    const auto queuesFull = [this]
++    // Keep reading when video decode lags behind realtime and starves audio, so audio
++    // stays fed and excess video packets resync cleanly at the next keyframe.
++    const bool audioStarvingForVideo =
++        m_caching == CACHESTATE_DONE && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
++        m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
++        m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
++        m_VideoPlayerAudio->AcceptsData() && m_VideoPlayerAudio->GetLevel() < 20 &&
++        m_CurrentVideo.id >= 0 && m_CurrentVideo.inited &&
++        m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
++        !m_VideoPlayerVideo->AcceptsData() && m_videoSawKeyframe;
++    const auto queuesFull = [this, audioStarvingForVideo]
+     {
+       return (!m_VideoPlayerAudio->AcceptsData() && m_CurrentAudio.id >= 0) ||
+-             (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.id >= 0);
++             (!audioStarvingForVideo && !m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.id >= 0);
+     };
+     if (queuesFull())
+     {
+@@ -2097,6 +2109,25 @@
+ void CVideoPlayer::ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket)
+ {
+   CheckStreamChanges(m_CurrentVideo, pStream);
++  if (pPacket->keyFrame)
++    m_videoSawKeyframe = true;
++  if (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.inited &&
++      m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
++      m_caching == CACHESTATE_DONE && m_playSpeed == DVD_PLAYSPEED_NORMAL && m_videoSawKeyframe)
++  {
++    m_waitVideoKeyframe = true;
++    CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++    return;
++  }
++  if (m_waitVideoKeyframe)
++  {
++    if (!pPacket->keyFrame)
++    {
++      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++      return;
++    }
++    m_waitVideoKeyframe = false;
++  }
+   bool checkcont = false;
+ 
+   if( pPacket->iSize != 4) //don't check the EOF_SEQUENCE of stillframes
+@@ -2470,7 +2501,8 @@
+           }
+           else if (m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
+                    m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+-                   m_VideoPlayerAudio->GetLevel() == 0)
++                   m_VideoPlayerAudio->GetLevel() == 0 &&
++                   m_VideoPlayerVideo->AcceptsData())
+           {
+             CLog::Log(LOGDEBUG,"CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
+             FlushBuffers(DVD_NOPTS_VALUE, true, true);
+@@ -5141,6 +5173,7 @@
+   m_CurrentVideo.dts         = DVD_NOPTS_VALUE;
+   m_CurrentVideo.startpts    = startpts;
+   m_CurrentVideo.packets = 0;
++  m_waitVideoKeyframe = false;
+ 
+   m_CurrentSubtitle.dts      = DVD_NOPTS_VALUE;
+   m_CurrentSubtitle.startpts = startpts;
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -807,4 +807,6 @@
+   std::atomic<bool> m_displayLost;
+ 
+   double m_messageQueueTimeSize{0.0};
++  bool m_videoSawKeyframe{false};
++  bool m_waitVideoKeyframe{false};
+ };
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -585,9 +585,10 @@
+       iDropDirective = CalcDropRequirement(pts);
+ 
+       // Framerate calibration exists to avoid dropping frames during normal playback before we're
+-      // confident what the real framerate is. That doesn't apply during trick-play and
+-      // DROP_VERYlATE must not be silently disabled.
+-      if ((iDropDirective & DROP_VERYLATE) && (m_bAllowDrop || m_speed > DVD_PLAYSPEED_NORMAL) &&
++      // confident what the real framerate is. That doesn't apply during trick-play or when
++      // container framerate is known, and DROP_VERYLATE must not be silently disabled.
++      if ((iDropDirective & DROP_VERYLATE) &&
++          (m_bAllowDrop || m_speed > DVD_PLAYSPEED_NORMAL || (!m_bFpsInvalid && m_fFrameRate > 0)) &&
+           !bPacketDrop)
+       {
+         bRequestDrop = true;
+@@ -1001,10 +1002,10 @@
+   if (buffer < 0)
+   {
+     // The render buffer pool can fill up in trick-play FF, with more new pictures decoded than
+-    // are taken out at the display rate.
+-    // Drop the picture to let the renderer naturally drain the pool and make room for next iteration.
++    // are taken out at the display rate, or during extreme software decoding lag.
++    // Drop the late picture to let the renderer naturally drain the pool and make room for next iteration.
+     // It will receive the most current new picture instead of whatever was decoded first (likely stale)
+-    if (m_speed > DVD_PLAYSPEED_NORMAL)
++    if (m_speed > DVD_PLAYSPEED_NORMAL || (m_bAllowDrop && pPicture->pts < iPlayingClock))
+     {
+       m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
+       return OUTPUT_DROPPED;
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -385,6 +385,8 @@
+     ret = SHADER_YV12_16;
+   else if (m_format == AV_PIX_FMT_NV12)
+     ret = SHADER_NV12;
++  else if (m_format == AV_PIX_FMT_P016)
++    ret = SHADER_NV12_RRG;
+   else if (m_format == AV_PIX_FMT_YUYV422)
+     ret = SHADER_YUY2;
+   else if (m_format == AV_PIX_FMT_UYVY422)
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -256,6 +256,8 @@
+   buf.m_srcColTransfer = picture.color_transfer;
+   buf.m_srcFullRange = picture.color_range == 1;
+   buf.m_srcBits = picture.colorBits;
++  if (m_format == AV_PIX_FMT_P016)
++    buf.m_srcTextureBits = picture.colorBits;
+ 
+   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
+   buf.displayMetadata = picture.displayMetadata;
+@@ -1090,7 +1092,7 @@
+ 
+ bool CLinuxRendererGLES::CreateTexture(int index)
+ {
+-  if (m_format == AV_PIX_FMT_NV12)
++  if (m_format == AV_PIX_FMT_NV12 || m_format == AV_PIX_FMT_P016)
+     return CreateNV12Texture(index);
+   else if (m_format == AV_PIX_FMT_YUYV422 || m_format == AV_PIX_FMT_UYVY422)
+     return CreatePackedYUVTexture(index);
+@@ -1102,7 +1104,7 @@
+ {
+   ReleaseBuffer(index);
+ 
+-  if (m_format == AV_PIX_FMT_NV12)
++  if (m_format == AV_PIX_FMT_NV12 || m_format == AV_PIX_FMT_P016)
+     DeleteNV12Texture(index);
+   else if (m_format == AV_PIX_FMT_YUYV422 || m_format == AV_PIX_FMT_UYVY422)
+     DeletePackedYUVTexture(index);
+@@ -1128,7 +1130,7 @@
+   m_buffers[index].videoBuffer->GetPlanes(dst.plane);
+   m_buffers[index].videoBuffer->GetStrides(dst.stride);
+ 
+-  if (m_format == AV_PIX_FMT_NV12)
++  if (m_format == AV_PIX_FMT_NV12 || m_format == AV_PIX_FMT_P016)
+   {
+     ret = UploadNV12Texture(index);
+   }
+@@ -1770,6 +1772,9 @@
+ {
+   CPictureBuffer& buf = m_buffers[source];
+   YuvImage* im = &buf.image;
++  const bool is16 = (m_format == AV_PIX_FMT_P016);
++  const GLenum yFmt = is16 ? GL_RED : GL_LUMINANCE;
++  const GLenum uvFmt = is16 ? GL_RG : GL_LUMINANCE_ALPHA;
+ 
+   bool deinterlacing;
+   if (m_currentField == FIELD_FULL)
+@@ -1788,37 +1793,37 @@
+   if (deinterlacing)
+   {
+     // Load Odd Y field
+-    LoadPlane(buf.fields[FIELD_TOP][0] , GL_LUMINANCE,
++    LoadPlane(buf.fields[FIELD_TOP][0] , yFmt,
+               im->width, im->height >> 1,
+-              im->stride[0]*2, im->bpp, im->plane[0]);
++              im->stride[0]*2, im->bpp, im->plane[0]);
+ 
+     // Load Even Y field
+-    LoadPlane(buf.fields[FIELD_BOT][0], GL_LUMINANCE,
++    LoadPlane(buf.fields[FIELD_BOT][0], yFmt,
+               im->width, im->height >> 1,
+-              im->stride[0]*2, im->bpp, im->plane[0] + im->stride[0]) ;
++              im->stride[0]*2, im->bpp, im->plane[0] + im->stride[0]);
+ 
+     // Load Odd UV Fields
+-    LoadPlane(buf.fields[FIELD_TOP][1], GL_LUMINANCE_ALPHA,
++    LoadPlane(buf.fields[FIELD_TOP][1], uvFmt,
+               im->width >> im->cshift_x, im->height >> (im->cshift_y + 1),
+-              im->stride[1]*2, im->bpp, im->plane[1]);
++              im->stride[1]*2, im->bpp, im->plane[1]);
+ 
+     // Load Even UV Fields
+-    LoadPlane(buf.fields[FIELD_BOT][1], GL_LUMINANCE_ALPHA,
++    LoadPlane(buf.fields[FIELD_BOT][1], uvFmt,
+               im->width >> im->cshift_x, im->height >> (im->cshift_y + 1),
+-              im->stride[1]*2, im->bpp, im->plane[1] + im->stride[1]);
++              im->stride[1]*2, im->bpp, im->plane[1] + im->stride[1]);
+ 
+   }
+   else
+   {
+     // Load Y plane
+-    LoadPlane(buf. fields[FIELD_FULL][0], GL_LUMINANCE,
++    LoadPlane(buf.fields[FIELD_FULL][0], yFmt,
+               im->width, im->height,
+-              im->stride[0], im->bpp, im->plane[0]);
++              im->stride[0], im->bpp, im->plane[0]);
+ 
+     // Load UV plane
+-    LoadPlane(buf.fields[FIELD_FULL][1], GL_LUMINANCE_ALPHA,
++    LoadPlane(buf.fields[FIELD_FULL][1], uvFmt,
+               im->width >> im->cshift_x, im->height >> im->cshift_y,
+-              im->stride[1], im->bpp, im->plane[1]);
++              im->stride[1], im->bpp, im->plane[1]);
+   }
+ 
+   VerifyGLState();
+@@ -1838,14 +1843,16 @@
+   // Delete any old texture
+   DeleteNV12Texture(index);
+ 
++  const bool is16 = (m_format == AV_PIX_FMT_P016);
+   im.height = m_sourceHeight;
+   im.width  = m_sourceWidth;
+   im.cshift_x = 1;
+   im.cshift_y = 1;
+-  im.bpp = 1;
++  im.bpp = is16 ? 2 : 1;
++  buf.m_srcTextureBits = is16 ? 16 : 8;
+ 
+-  im.stride[0] = im.width;
+-  im.stride[1] = im.width;
++  im.stride[0] = im.width * im.bpp;
++  im.stride[1] = im.width * im.bpp;
+   im.stride[2] = 0;
+ 
+   im.plane[0] = nullptr;
+@@ -1910,11 +1917,25 @@
+ 
+       if (p == 1)
+       {
+-        glTexImage2D(m_textureTarget, 0, GL_LUMINANCE_ALPHA, plane.texwidth, plane.texheight, 0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, nullptr);
++#if defined(GL_RG16_EXT)
++        if (is16)
++          glTexImage2D(m_textureTarget, 0, GL_RG16_EXT, plane.texwidth, plane.texheight, 0, GL_RG,
++                       GL_UNSIGNED_SHORT, nullptr);
++        else
++#endif
++          glTexImage2D(m_textureTarget, 0, GL_LUMINANCE_ALPHA, plane.texwidth, plane.texheight, 0,
++                       GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, nullptr);
+       }
+       else
+       {
+-        glTexImage2D(m_textureTarget, 0, GL_LUMINANCE, plane.texwidth, plane.texheight, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
++#if defined(GL_R16_EXT)
++        if (is16)
++          glTexImage2D(m_textureTarget, 0, GL_R16_EXT, plane.texwidth, plane.texheight, 0, GL_RED,
++                       GL_UNSIGNED_SHORT, nullptr);
++        else
++#endif
++          glTexImage2D(m_textureTarget, 0, GL_LUMINANCE, plane.texwidth, plane.texheight, 0,
++                       GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+       }
+ 
+       glTexParameteri(m_textureTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
