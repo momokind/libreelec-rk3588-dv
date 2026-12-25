@@ -1,0 +1,95 @@
+From: RK3588-LibreELEC <momokind2002@gmail.com>
+Subject: [PATCH] VideoPlayer: DRM PRIME: export live player info to /run/kodi-player-info.json
+
+Export the DRM PRIME renderer's DescribePicture / CDVTunnelDRMPRIME
+telemetry (Dolby Vision profile, FEL/MEL layers, CM v2.9/v4.0, GPU
+frame time, output signal/link, and dropped/skipped frame counts)
+atomically to /run/kodi-player-info.json (tmpfs) once per second during
+playback even when the PlayerProcessInfo OSD dialog is closed, and
+remove the file when the renderer is destroyed.
+
+This allows external/web monitoring addons (such as service.rk3588.hud)
+to read authoritative real-time playback details without opening the
+on-screen OSD.
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -39,10 +39,53 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdio>
++#include <fstream>
+ #include <vector>
+ 
+ #include <drm_fourcc.h>
+ 
+ using namespace KODI::WINDOWING::GBM;
+ 
++namespace
++{
++constexpr const char* PLAYER_INFO_JSON_PATH = "/run/kodi-player-info.json";
++constexpr const char* PLAYER_INFO_JSON_TMP = "/run/kodi-player-info.json.tmp";
++
++std::string JsonEscape(const std::string& in)
++{
++  std::string out;
++  out.reserve(in.size() + 8);
++  for (unsigned char c : in)
++  {
++    if (c == '"')
++      out += "\\\"";
++    else if (c == '\\')
++      out += "\\\\";
++    else if (c == '\n')
++      out += "\\n";
++    else if (c == '\r')
++      out += "\\r";
++    else if (c == '\t')
++      out += "\\t";
++    else if (c >= 0x20)
++      out.push_back(static_cast<char>(c));
++  }
++  return out;
++}
++
++void WritePlayerInfoJson(const DRMPRIME::PlayerInfo& info, int dropped, int skipped)
++{
++  std::ofstream out(PLAYER_INFO_JSON_TMP, std::ios::out | std::ios::trunc);
++  if (!out)
++    return;
++  out << "{\"Info.Dropped\":" << dropped << ",\"Info.Skipped\":" << skipped;
++  for (const auto& [key, val] : info)
++    out << ",\"" << JsonEscape(key) << "\":\"" << JsonEscape(val) << "\"";
++  out << "}\n";
++  out.close();
++  std::rename(PLAYER_INFO_JSON_TMP, PLAYER_INFO_JSON_PATH);
++}
++} // namespace
++
+ CRendererDRMPRIME::~CRendererDRMPRIME()
+ {
++  std::remove(PLAYER_INFO_JSON_PATH);
+ #if defined(HAVE_PIDV)
+   SetGuiCapture(false);
+   m_dolbyVision.reset();
+@@ -856,8 +899,9 @@ void CRendererDRMPRIME::UpdatePlayerInfo(CVideoBufferDRMPRIME* buffer)
+ {
+   using namespace std::chrono_literals;
+   CDataCacheCore& dataCache = CServiceBroker::GetDataCacheCore();
+   const auto now = std::chrono::steady_clock::now();
+-  if (!dataCache.IsPlayerInfoShown() || now - m_playerInfoTime < 500ms)
++  const auto interval = dataCache.IsPlayerInfoShown() ? 500ms : 1000ms;
++  if (now - m_playerInfoTime < interval)
+     return;
+   m_playerInfoTime = now;
+ 
+@@ -887,6 +931,7 @@ void CRendererDRMPRIME::UpdatePlayerInfo(CVideoBufferDRMPRIME* buffer)
+   }
+ #endif
+ 
++  WritePlayerInfoJson(info, dataCache.GetVideoDropped(), dataCache.GetVideoSkipped());
+   dataCache.SetVideoPlayerInfo(std::move(info));
+ }
+ 
