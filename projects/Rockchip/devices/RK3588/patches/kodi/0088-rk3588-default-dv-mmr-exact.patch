@@ -1,0 +1,42 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] RK3588: restore Exact Dolby Vision Chroma MMR default (digit-split FP32)
+
+With pure-FP32 digit-split exact MMR in pi-dv-engine (0011), PI_MMR_EXACT
+achieves bit-exact 64-bit results using IEEE-754 float32 FMA alone without
+triggering PanVK 64-bit integer emulation (umulExtended/uaddCarry) stalls
+or momentary green flashes on heavy Profile 7 FEL discs. Restore Exact as
+the default while keeping Float / Split / Exact (64-bit) selectable in
+Expert settings.
+
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -405,6 +405,6 @@
+           <requirement>HAVE_PIDV</requirement>
+           <level>3</level>
+-          <default>3</default>
++          <default>0</default>
+           <constraints>
+             <options>
+               <option label="36649">0</option>
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.h
+@@ -47,7 +47,7 @@
+       bool operator==(const Metadata& other) const = default;
+     };
+ 
+-    pi_mmr_mode mmr = PI_MMR_FLOAT;
++    pi_mmr_mode mmr = PI_MMR_EXACT;
+     pi_filters filters = PI_FILTERS_CB1;
+     pi_el_upscale elUpscale = PI_EL_BILINEAR;
+     pi_output_mode outputMode = PI_OUT_DV_STANDARD;
+--- a/xbmc/cores/VideoSettings.cpp
++++ b/xbmc/cores/VideoSettings.cpp
+@@ -46,7 +46,7 @@
+   m_DolbyVision = true;
+   m_DolbyVisionEL = VS_DOLBYVISION_EL_AUTO;
+   m_DolbyVisionUpscale = VS_DOLBYVISION_UPSCALE_BILINEAR;
+-  m_DolbyVisionMMR = VS_DOLBYVISION_MMR_FLOAT;
++  m_DolbyVisionMMR = VS_DOLBYVISION_MMR_EXACT;
+   m_DolbyVisionFilters = VS_DOLBYVISION_FILTERS_CB1;
+   m_DolbyVisionInfoframe = VS_DOLBYVISION_INFOFRAME_AUTO;
+   m_DolbyVisionCM4 = VS_DOLBYVISION_CM4_OFF;

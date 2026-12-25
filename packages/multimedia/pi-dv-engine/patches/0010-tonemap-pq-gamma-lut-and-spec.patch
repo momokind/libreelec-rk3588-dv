@@ -1,0 +1,524 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] Use bit-indexed PQ/Gamma LUTs and spec constants for P2 tone mapping
+
+Replace per-pixel pow() calls in p2_pack.frag tonemap_pixel() (PQ EOTF,
+PQ OETF, BT.2390 EETF round-trip, and SDR Gamma 2.2/2.4) with a single
+double-precision precomputed RGBA32F texel buffer (binding 17, 31237 texels,
+~488 KiB) indexed directly from IEEE-754 float32 bits (after LibreELEC-Hades
+libplacebo-9996 / kodi-9451):
+- PQ EOTF: cubic over 256 cells/octave on [2^-22, 1] (5633 texels)
+- PQ OETF: quadratic hi+lo over 128 cells/octave on [2^-126, 2) (16384 texels)
+- SDR Gamma 2.2 / 2.4: quadratic hi+lo over 128 cells/octave on [2^-36, 1]
+
+Also promote tonemap_pixel() mode flags (need_lin_lms, do_eetf, bt709,
+gamma24) to a P2 Vulkan specialisation constant (TM_FLAGS, constant_id 13)
+and precompute reciprocals (inv_peak, inv_span, inv_1mks) on the CPU,
+eliminating per-pixel pow(), divisions, and runtime mode branches on Mali-G610.
+
+--- a/engine/pi_engine.c	2026-12-25 22:54:06
++++ b/engine/pi_engine.c	2026-12-25 23:06:58
+@@ -112,15 +112,16 @@
+     {14, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER},   /* BL chroma, RG32UI */
+     {15, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER},   /* PO: the overlay, R32UI */
+     {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* PO's codes, bilinear */
++    {17, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER},   /* P2 non-tunnel: PQ/Gamma LUTs, RGBA32F */
+ };
+ enum { NB = sizeof(bindings) / sizeof(bindings[0]) };
+ 
+-/* Specialisation keys: P1's constant ids 0..15, and K1_PRE, which selects P0's
+- * shader (its METHOD, ELUP and QUAD are P1's ids); P2's 1..12. */
++/* Specialisation keys: P1's constant ids 0..16, and K1_PRE, which selects P0's
++ * shader (its METHOD, ELUP and QUAD are P1's ids); P2's 1..13. */
+ enum { K1_MODE, K1_METHOD, K1_DUAL, K1_KIND0, K1_KIND1, K1_ORDER0, K1_ORDER1, K1_SINGLE, K1_PIECE, K1_ORDER2,
+        K1_FAST, K1_MARK, K1_GUARD, K1_ELUP, K1_ELOUT, K1_QUAD, K1_NV15, K1_PRE, K1_N };
+ enum { K2_ANNEXB, K2_TOP_LEFT, K2_ABLATE, K2_BARS, K2_SINGLE, K2_FULL422, K2_ELUP, K2_OVERLAY, K2_INTERIOR, K2_NV15, K2_OUTMODE,
+-       K2_OUTBITS, K2_N };
++       K2_OUTBITS, K2_TM_FLAGS, K2_N };
+ enum { MAX_SPEC = 18, KEY_MAX = K1_N };
+ /* EL upscales whose vertical filter P1 does (the vertical pairs): Annex B.
+  * Bicubic's 2 column pairs are cheaper filtered in P2, and Lanczos-3's
+@@ -279,6 +280,9 @@
+     VkDescriptorSetLayout dsl;
+     VkPipelineLayout pl;
+     VkDescriptorPool dpool;
++    VkBuffer pq_lut;
++    VkDeviceMemory pq_lut_mem;
++    VkBufferView pq_lut_view;
+     VkRenderPass rp[4];   /* P1, P2, P0, PO */
+     VkRenderPass rp_cells; /* PM: its cells, cleared */
+     VkExtent2D gran[4];   /* their render area granularity (V3D's tile) */
+@@ -1138,7 +1142,7 @@
+                                        .descriptorPool = e->dpool, .descriptorSetCount = 1, .pSetLayouts = &e->dsl};
+     VKC(e, vkAllocateDescriptorSets(e->dev, &dai, &c->ds));
+     VkDescriptorBufferInfo ub = {c->ubo, 0, VK_WHOLE_SIZE}, rb = {c->reshape, 0, VK_WHOLE_SIZE};
+-    VkWriteDescriptorSet wr[6] = {
++    VkWriteDescriptorSet wr[7] = {
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 0, .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ub},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 1, .descriptorCount = 1,
+@@ -1151,8 +1155,10 @@
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &rb},
+         /* the overlay until a frame has one: any R32UI buffer */
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 15, .descriptorCount = 1,
+-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &c->tview}};
+-    vkUpdateDescriptorSets(e->dev, 6, wr, 0, NULL);
++         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &c->tview},
++        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 17, .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &e->pq_lut_view}};
++    vkUpdateDescriptorSets(e->dev, 7, wr, 0, NULL);
+     VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                        .commandPool = e->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                        .commandBufferCount = 1};
+@@ -1265,6 +1271,139 @@
+     return 0;
+ }
+ 
++/* Bit-indexed transfer-function LUTs (binding 17, RGBA32F) for P2 non-tunnel
++ * tone mapping: PQ EOTF (cubic, 256 cells/octave over [2^-22, 1]), PQ OETF
++ * (quadratic hi+lo, 128 cells/octave over [2^-126, 2)), and SDR Gamma 2.2 / 2.4
++ * (quadratic hi+lo, 128 cells/octave over [2^-36, 1]). */
++enum {
++    PQ_LUT_EOTF = 0,
++    PQ_LUT_EOTF_N = 5633,
++    PQ_LUT_OETF = PQ_LUT_EOTF + PQ_LUT_EOTF_N,
++    PQ_LUT_OETF_N = 16384,
++    PQ_LUT_G22 = PQ_LUT_OETF + PQ_LUT_OETF_N,
++    PQ_LUT_GAMMA_N = 4610,
++    PQ_LUT_G24 = PQ_LUT_G22 + PQ_LUT_GAMMA_N,
++    PQ_LUT_TOTAL = PQ_LUT_G24 + PQ_LUT_GAMMA_N,
++};
++
++static double pq_eotf_d(double e)
++{
++    if (e <= 0.0)
++        return 0.0;
++    const double m1 = 2610.0 / 16384.0;
++    const double m2 = 2523.0 / 32.0;
++    const double c1 = 3424.0 / 4096.0;
++    const double c2 = 2413.0 / 128.0;
++    const double c3 = 2392.0 / 128.0;
++    double p = pow(e, 1.0 / m2);
++    double num = p - c1;
++    if (num <= 0.0)
++        return 0.0;
++    return pow(num / (c2 - c3 * p), 1.0 / m1);
++}
++
++static double pq_oetf_d(double lin)
++{
++    if (lin <= 0.0)
++        return 0.0;
++    const double m1 = 2610.0 / 16384.0;
++    const double m2 = 2523.0 / 32.0;
++    const double c1 = 3424.0 / 4096.0;
++    const double c2 = 2413.0 / 128.0;
++    const double c3 = 2392.0 / 128.0;
++    double pw = pow(lin, m1);
++    return pow((c1 + c2 * pw) / (1.0 + c3 * pw), m2);
++}
++
++static double gamma22_d(double x) { return x <= 0.0 ? 0.0 : pow(x, 1.0 / 2.2); }
++static double gamma24_d(double x) { return x <= 0.0 ? 0.0 : pow(x, 1.0 / 2.4); }
++
++static void lut_cubic(double (*f)(double), double x0, double x1, double q[4])
++{
++    double w = x1 - x0, a = f(x0);
++    double d1 = (f(x0 + 0.25 * w) - a) / 0.25;
++    double d2 = (f(x0 + 0.75 * w) - a) / 0.75;
++    double d3 = f(x1) - a;
++    double e1 = (d2 - d1) / 0.5, e2 = (d3 - d2) / 0.25;
++    q[0] = a;
++    q[3] = (e2 - e1) / 0.75;
++    q[2] = e1 - q[3];
++    q[1] = d1 - 0.25 * (q[2] + 0.25 * q[3]);
++}
++
++static void lut_quad(double (*f)(double), double x0, double x1, double q[3])
++{
++    double a = f(x0), m = f(0.5 * (x0 + x1)), b = f(x1);
++    q[0] = a;
++    q[1] = 4.0 * m - 3.0 * a - b;
++    q[2] = 2.0 * (a + b) - 4.0 * m;
++}
++
++static void fill_gamma_lut(float *dst, double (*f)(double))
++{
++    memset(dst, 0, 4 * sizeof(float));
++    for (int idx = 1; idx < PQ_LUT_GAMMA_N; idx++) {
++        int k = idx + 11647;   /* 11648 (2^-36) .. 16256 (1.0) */
++        float *o = dst + 4 * idx;
++        if (k == 16256) {
++            o[0] = 1.0f;
++            o[1] = o[2] = o[3] = 0.0f;
++            continue;
++        }
++        double s = ldexp(1.0, (k >> 7) - 127);
++        double x0 = s * (1.0 + (k & 127) / 128.0);
++        double q[3];
++        lut_quad(f, x0, x0 + s / 128.0, q);
++        o[0] = (float)q[0];
++        o[1] = (float)(q[0] - (double)o[0]);
++        o[2] = (float)ldexp(q[1], -16);
++        o[3] = (float)ldexp(q[2], -32);
++    }
++}
++
++static int create_pq_lut(struct pi_engine *e)
++{
++    void *map = NULL;
++    int rc = host_buffer(e, (VkDeviceSize)PQ_LUT_TOTAL * 16, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, &e->pq_lut,
++                         &e->pq_lut_mem, &map);
++    if (rc)
++        return rc;
++    float *buf = map;
++    const double from = ldexp(1.0, -22);
++    for (int idx = 0; idx < PQ_LUT_EOTF_N; idx++) {
++        int k = idx + 26880;   /* 105 * 256 (2^-22) .. 127 * 256 (1.0) */
++        double s = ldexp(1.0, (k >> 8) - 127);
++        double x0 = s * (1.0 + (k & 255) / 256.0);
++        double q[4];
++        lut_cubic(pq_eotf_d, x0 - from, x0 + s / 256.0 - from, q);
++        float *o = buf + 4 * (PQ_LUT_EOTF + idx);
++        for (int i = 0; i < 4; i++)
++            o[i] = (float)ldexp(q[i], -15 * i);
++    }
++    for (int k = 0; k < PQ_LUT_OETF_N; k++) {
++        float *o = buf + 4 * (PQ_LUT_OETF + k);
++        if (k < 128) {
++            o[0] = o[1] = o[2] = o[3] = 0.0f;
++            continue;
++        }
++        double s = ldexp(1.0, (k >> 7) - 127);
++        double x0 = s * (1.0 + (k & 127) / 128.0);
++        double q[3];
++        lut_quad(pq_oetf_d, x0, x0 + s / 128.0, q);
++        o[0] = (float)q[0];
++        o[1] = (float)(q[0] - (double)o[0]);
++        o[2] = (float)ldexp(q[1], -16);
++        o[3] = (float)ldexp(q[2], -32);
++    }
++    fill_gamma_lut(buf + 4 * PQ_LUT_G22, gamma22_d);
++    fill_gamma_lut(buf + 4 * PQ_LUT_G24, gamma24_d);
++    vkUnmapMemory(e->dev, e->pq_lut_mem);
++    VkBufferViewCreateInfo bvi = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = e->pq_lut,
++                                  .format = VK_FORMAT_R32G32B32A32_SFLOAT, .range = VK_WHOLE_SIZE};
++    VKC(e, vkCreateBufferView(e->dev, &bvi, NULL, &e->pq_lut_view));
++    return 0;
++}
++
+ static int create(struct pi_engine *e)
+ {
+     int rc = create_device(e);
+@@ -1315,6 +1454,8 @@
+     e->gran[0].width = gp.width > e->gran[0].width ? gp.width : e->gran[0].width;
+     e->gran[0].height = gp.height > e->gran[0].height ? gp.height : e->gran[0].height;
+     cache_load(e);
++    if ((rc = create_pq_lut(e)))
++        return rc;
+     for (int k = 0; k < PI_FRAMES_IN_FLIGHT; k++)
+         if ((rc = create_ctx(e, &e->c[k])))
+             return rc;
+@@ -1921,6 +2062,9 @@
+         vkDestroyRenderPass(e->dev, e->rp1_pair, NULL);
+         vkDestroyRenderPass(e->dev, e->rp_cells, NULL);
+         vkDestroyDescriptorPool(e->dev, e->dpool, NULL);   /* frees the sets */
++        vkDestroyBufferView(e->dev, e->pq_lut_view, NULL);
++        vkDestroyBuffer(e->dev, e->pq_lut, NULL);
++        vkFreeMemory(e->dev, e->pq_lut_mem, NULL);
+         vkDestroyPipelineLayout(e->dev, e->pl, NULL);
+         vkDestroyDescriptorSetLayout(e->dev, e->dsl, NULL);
+         vkDestroySampler(e->dev, e->sampler, NULL);
+@@ -2310,19 +2454,6 @@
+     return 0;
+ }
+ 
+-static double pq_oetf_d(double lin)
+-{
+-    if (lin <= 0.0)
+-        return 0.0;
+-    const double m1 = 2610.0 / 16384.0;
+-    const double m2 = 2523.0 / 32.0;
+-    const double c1 = 3424.0 / 4096.0;
+-    const double c2 = 2413.0 / 128.0;
+-    const double c3 = 2392.0 / 128.0;
+-    double pw = pow(lin, m1);
+-    return pow((c1 + c2 * pw) / (1.0 + c3 * pw), m2);
+-}
+-
+ static int mat3_inv(const double m[9], double inv[9])
+ {
+     double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+@@ -2337,14 +2468,14 @@
+     return 0;
+ }
+ 
+-static void tm_params(const struct pi_engine *e, const AVDOVIMetadata *md, struct params *q)
++static uint32_t tm_params(const struct pi_engine *e, const AVDOVIMetadata *md, struct params *q)
+ {
+     memset(q->tm_ycc, 0, sizeof(q->tm_ycc));
+     memset(q->tm_lms, 0, sizeof(q->tm_lms));
+     memset(q->tm_eetf, 0, sizeof(q->tm_eetf));
+     memset(q->tm_cfg, 0, sizeof(q->tm_cfg));
+     if (e->o.output_mode == PI_OUT_DV_STANDARD || !md)
+-        return;
++        return 0;
+     const AVDOVIColorMetadata *cm = av_dovi_get_color(md);
+     for (int r = 0; r < 3; r++) {
+         for (int c = 0; c < 3; c++)
+@@ -2370,8 +2501,11 @@
+                 q->tm_lms[r][c] = (float)sum;
+             }
+     } else {
+-        for (int r = 0; r < 3; r++)
++        memset(m_lin, 0, sizeof(m_lin));
++        for (int r = 0; r < 3; r++) {
++            m_lin[3 * r + r] = 1.0;
+             q->tm_lms[r][r] = 1.0f;
++        }
+     }
+     int need_lin_lms = (cm->signal_color_space != 0);
+     if (!need_lin_lms) {
+@@ -2407,28 +2541,35 @@
+         if (e->o.output_mode == PI_OUT_SDR || lw > dst_max_pq + 1e-4)
+             do_eetf = 1;
+     }
++    double span = 1.0, ks = 0.0;
+     if (do_eetf) {
+         if (lw < dst_max_pq)
+             lw = dst_max_pq;
+-        double span = lw - lb;
+-        double max_lum = span > 1e-5 ? (dst_max_pq - lb) / span : 1.0;
++        span = lw - lb;
++        if (span < 1e-5)
++            span = 1e-5;
++        double max_lum = (dst_max_pq - lb) / span;
+         if (max_lum > 1.0) max_lum = 1.0;
+         if (max_lum < 0.05) max_lum = 0.05;
+-        double ks = 1.5 * max_lum - 0.5;
++        ks = 1.5 * max_lum - 0.5;
+         if (ks < 0.0) ks = 0.0;
+         if (ks > 1.0) ks = 1.0;
+         q->tm_eetf[0] = (float)lb;
+-        q->tm_eetf[1] = (float)lw;
++        q->tm_eetf[1] = (float)(1.0 / span);
+         q->tm_eetf[2] = (float)max_lum;
+         q->tm_eetf[3] = (float)ks;
+         need_lin_lms = 1;
+     }
+-    unsigned flags = (need_lin_lms ? 1u : 0u) | (do_eetf ? 2u : 0u) |
+-                     (e->o.output_mode == PI_OUT_SDR && e->o.sdr_gamut == PI_GAMUT_BT709 ? 4u : 0u);
+-    q->tm_cfg[0] = (float)((target_nits ? (double)target_nits : 203.0) / 10000.0);
+-    q->tm_cfg[1] = e->o.sdr_gamma == PI_GAMMA_24 ? (1.0f / 2.4f) : (1.0f / 2.2f);
+-    q->tm_cfg[2] = (float)flags;
+-    q->tm_cfg[3] = 0.0f;
++    double peak_norm = (target_nits ? (double)target_nits : 203.0) / 10000.0;
++    q->tm_cfg[0] = (float)(1.0 / (peak_norm > 1e-5 ? peak_norm : 1e-5));
++    q->tm_cfg[1] = (float)span;
++    q->tm_cfg[2] = 0.0f;
++    q->tm_cfg[3] = (float)(1.0 / (1.0 - ks > 1e-5 ? 1.0 - ks : 1e-5));
++    if (e->o.output_mode == PI_OUT_SDR)
++        need_lin_lms = 1;
++    return (need_lin_lms ? 1u : 0u) | (do_eetf ? 2u : 0u) |
++           (e->o.output_mode == PI_OUT_SDR && e->o.sdr_gamut == PI_GAMUT_BT709 ? 4u : 0u) |
++           (e->o.output_mode == PI_OUT_SDR && e->o.sdr_gamma == PI_GAMMA_24 ? 8u : 0u);
+ }
+ 
+ /* The frame's own Params over the generation's. */
+@@ -2452,7 +2593,8 @@
+ }
+ 
+ /* The pipelines' keys for this frame. */
+-static void keys(const struct pi_engine *e, const dvvk_plan *p, int nv15, uint32_t k1[K1_N], uint32_t k2[K2_N])
++static void keys(const struct pi_engine *e, const dvvk_plan *p, int nv15, uint32_t tm_flags, uint32_t k1[K1_N],
++                 uint32_t k2[K2_N])
+ {
+     const struct route *rt = &e->route;
+     memset(k1, 0, K1_N * 4);
+@@ -2498,6 +2640,7 @@
+     k2[K2_NV15] = (uint32_t)nv15;
+     k2[K2_OUTMODE] = (uint32_t)e->o.output_mode;
+     k2[K2_OUTBITS] = e->o.output_bits == 10 ? 10u : 8u;
++    k2[K2_TM_FLAGS] = tm_flags;
+ }
+ 
+ struct band {
+@@ -3439,8 +3582,9 @@
+     if ((rc = bind_inputs(e, c, f->bl, f->el ? f->el : f->bl, q)))
+         goto release;
+     frame_params(e, p, f->el, oy, q);
++    uint32_t tm_flags = 0;
+     if (dovi->size >= sizeof(AVDOVIMetadata))
+-        tm_params(e, (const AVDOVIMetadata *)dovi->data, q);
++        tm_flags = tm_params(e, (const AVDOVIMetadata *)dovi->data, q);
+     struct overlay_pass op = {0};
+     struct overlay_key okey;   /* this frame's overlay, recorded once submitted */
+     if (ov) {
+@@ -3512,7 +3656,7 @@
+     /* pipelines */
+     uint32_t k1[K1_N], k2[K2_N], kb[K2_N] = {[K2_BARS] = 1, [K2_OUTMODE] = (uint32_t)e->o.output_mode,
+                                              [K2_OUTBITS] = e->o.output_bits == 10 ? 10u : 8u};
+-    keys(e, p, frame_is_nv15(f->bl), k1, k2);
++    keys(e, p, frame_is_nv15(f->bl), tm_flags, k1, k2);
+     uint32_t k2i[K2_N];
+     memcpy(k2i, k2, sizeof(k2i));
+     k2i[K2_INTERIOR] = 1;
+@@ -3532,7 +3676,8 @@
+                                                                     : 1u;
+     uint32_t k2o[K2_N], kbo[K2_N] = {[K2_BARS] = 1, [K2_OVERLAY] = mode,
+                                      [K2_OUTMODE] = (uint32_t)e->o.output_mode,
+-                                     [K2_OUTBITS] = e->o.output_bits == 10 ? 10u : 8u};
++                                     [K2_OUTBITS] = e->o.output_bits == 10 ? 10u : 8u,
++                                     [K2_TM_FLAGS] = tm_flags};
+     memcpy(k2o, k2, sizeof(k2o));
+     k2o[K2_OVERLAY] = mode;
+     if (ov) {
+--- a/engine/shaders/p2_pack.frag	2026-12-25 22:54:06
++++ b/engine/shaders/p2_pack.frag	2026-12-25 23:07:22
+@@ -58,7 +58,14 @@
+ // Non-tunnel output packing: 8 = XRGB8888, 10 = XRGB2101010. A spec constant,
+ // so only one packing survives compilation.
+ layout(constant_id = 12) const uint OUTBITS = 8;
++// Non-tunnel tone-mapping flags (spec constant: dead paths eliminated at compile time):
++//   bit 0: need PQ EOTF + tm_lms matrix
++//   bit 1: apply per-frame BT.2390 L1 EETF
++//   bit 2: SDR BT.2020 -> BT.709 gamut matrix
++//   bit 3: SDR Gamma 2.4 (else Gamma 2.2)
++layout(constant_id = 13) const uint TM_FLAGS = 0;
+ layout(binding = 16) uniform sampler2D overlay_codes;   // PO: (Y, Cb, Cr) x alpha / 4096, alpha
++layout(binding = 17) uniform samplerBuffer pq_lut;      // PQ EOTF/OETF + SDR Gamma 2.2/2.4 LUTs
+ 
+ uint packet_byte(uint i) { return (P.packets[i >> 4][(i >> 2) & 3u] >> (8u * (i & 3u))) & 255u; }
+ 
+@@ -84,50 +91,41 @@
+     return uint(clamp(t >> 4, 0, 4095));
+ }
+ 
+-vec3 pq_eotf(vec3 v)
+-{
+-    const float m1 = 2610.0 / 16384.0;
+-    const float m2 = 2523.0 / 32.0;
+-    const float c1 = 3424.0 / 4096.0;
+-    const float c2 = 2413.0 / 128.0;
+-    const float c3 = 2392.0 / 128.0;
+-    vec3 p = pow(max(v, vec3(0.0)), vec3(1.0 / m2));
+-    return pow(max(p - c1, vec3(0.0)) / max(c2 - c3 * p, vec3(1e-7)), vec3(1.0 / m1));
+-}
++// Bit-indexed transfer-function LUTs (zero pow/exp/log, zero branches;
++// built in double precision in pi_engine.c create_pq_lut).
++const int PQ_LUT_EOTF = 0, PQ_LUT_OETF = 5633, PQ_LUT_G22 = 22017, PQ_LUT_G24 = 26627;
+ 
+ float pq_eotf1(float v)
+ {
+-    const float m1 = 2610.0 / 16384.0;
+-    const float m2 = 2523.0 / 32.0;
+-    const float c1 = 3424.0 / 4096.0;
+-    const float c2 = 2413.0 / 128.0;
+-    const float c3 = 2392.0 / 128.0;
+-    float p = pow(max(v, 0.0), 1.0 / m2);
+-    return pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-7), 1.0 / m1);
++    uint b = floatBitsToUint(clamp(v, 0.0, 1.0) + 2.384185791015625e-07);
++    vec4 q = texelFetch(pq_lut, PQ_LUT_EOTF + int(b >> 15u) - 26880);
++    float t = float(b & 32767u);
++    return q.x + t * (q.y + t * (q.z + t * q.w));
+ }
+ 
+-vec3 pq_oetf(vec3 v)
++vec3 pq_eotf(vec3 v) { return vec3(pq_eotf1(v.x), pq_eotf1(v.y), pq_eotf1(v.z)); }
++
++float pq_oetf1(float v)
+ {
+-    const float m1 = 2610.0 / 16384.0;
+-    const float m2 = 2523.0 / 32.0;
+-    const float c1 = 3424.0 / 4096.0;
+-    const float c2 = 2413.0 / 128.0;
+-    const float c3 = 2392.0 / 128.0;
+-    vec3 pw = pow(max(v, vec3(0.0)), vec3(m1));
+-    return pow((c1 + c2 * pw) / (1.0 + c3 * pw), vec3(m2));
++    uint b = floatBitsToUint(clamp(v, 0.0, 1.99999988079071044921875));
++    vec4 q = texelFetch(pq_lut, PQ_LUT_OETF + int(b >> 16u));
++    float t = float(b & 65535u);
++    return q.x + (q.y + t * (q.z + t * q.w));
+ }
+ 
+-float pq_oetf1(float v)
++vec3 pq_oetf(vec3 v) { return vec3(pq_oetf1(v.x), pq_oetf1(v.y), pq_oetf1(v.z)); }
++
++float sdr_gamma1(float v)
+ {
+-    const float m1 = 2610.0 / 16384.0;
+-    const float m2 = 2523.0 / 32.0;
+-    const float c1 = 3424.0 / 4096.0;
+-    const float c2 = 2413.0 / 128.0;
+-    const float c3 = 2392.0 / 128.0;
+-    float pw = pow(max(v, 0.0), m1);
+-    return pow((c1 + c2 * pw) / (1.0 + c3 * pw), m2);
++    uint b = floatBitsToUint(clamp(v, 0.0, 1.0));
++    int base = (TM_FLAGS & 8u) != 0u ? PQ_LUT_G24 : PQ_LUT_G22;
++    vec4 q = texelFetch(pq_lut, base + max(int(b >> 16u) - 11647, 0));
++    float t = float(b & 65535u);
++    return q.x + (q.y + t * (q.z + t * q.w));
+ }
+ 
++vec3 sdr_gamma(vec3 v) { return vec3(sdr_gamma1(v.x), sdr_gamma1(v.y), sdr_gamma1(v.z)); }
++
+ float bayer4x4(uint x, uint y)
+ {
+     uint a = (((x ^ y) & 1u) << 3u) | ((y & 1u) << 2u) | ((((x ^ y) & 2u) >> 1u) << 1u) | ((y & 2u) >> 1u);
+@@ -139,47 +137,43 @@
+     vec3 s = vec3(float(yy), float(cb), float(cr)) * (1.0 / 4096.0) -
+              vec3(P.tm_ycc[0].w, P.tm_ycc[1].w, P.tm_ycc[2].w);
+     vec3 nl = clamp(vec3(dot(P.tm_ycc[0].xyz, s), dot(P.tm_ycc[1].xyz, s), dot(P.tm_ycc[2].xyz, s)), 0.0, 1.0);
+-    uint flags = uint(P.tm_cfg.z + 0.5);
+     vec3 enc;
+-    if (OUTMODE == 1u && (flags & 1u) == 0u) {
++    if (OUTMODE == 1u && (TM_FLAGS & 1u) == 0u) {
+         enc = nl;
+     } else {
+         vec3 lin = pq_eotf(nl);
+         vec3 rgb = max(vec3(dot(P.tm_lms[0].xyz, lin), dot(P.tm_lms[1].xyz, lin), dot(P.tm_lms[2].xyz, lin)),
+                        vec3(0.0));
+-        if ((flags & 2u) != 0u) {
++        if ((TM_FLAGS & 2u) != 0u) {
+             float mx = max(rgb.r, max(rgb.g, rgb.b));
+             if (mx > 1e-7) {
+                 float e_in = pq_oetf1(mx);
+                 float lb = P.tm_eetf.x;
+-                float span = max(P.tm_eetf.y - lb, 1e-5);
+-                float e1 = clamp((e_in - lb) / span, 0.0, 1.0);
++                float e1 = clamp((e_in - lb) * P.tm_eetf.y, 0.0, 1.0);
+                 float ks = P.tm_eetf.w;
+-                float max_lum = P.tm_eetf.z;
+                 float e2 = e1;
+                 if (e1 > ks) {
+-                    float t = (e1 - ks) / max(1.0 - ks, 1e-5);
++                    float t = (e1 - ks) * P.tm_cfg.w;
+                     float t2 = t * t;
+                     float t3 = t2 * t;
+                     e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks +
+                          (t3 - 2.0 * t2 + t) * (1.0 - ks) +
+-                         (-2.0 * t3 + 3.0 * t2) * max_lum;
++                         (-2.0 * t3 + 3.0 * t2) * P.tm_eetf.z;
+                 }
+-                float e3 = e2 + P.tm_cfg.w * pow(1.0 - e2, 4.0);
+-                float e4 = e3 * span + lb;
++                float e4 = e2 * P.tm_cfg.y + lb;
+                 rgb *= (pq_eotf1(e4) / mx);
+             }
+         }
+         if (OUTMODE == 1u) {
+-            enc = pq_oetf(clamp(rgb, 0.0, 1.0));
++            enc = pq_oetf(min(rgb, vec3(1.0)));
+         } else {
+-            rgb /= max(P.tm_cfg.x, 1e-5);
+-            if ((flags & 4u) != 0u) {
++            rgb *= P.tm_cfg.x;
++            if ((TM_FLAGS & 4u) != 0u) {
+                 rgb = vec3( 1.6604910 * rgb.r - 0.5876411 * rgb.g - 0.0728499 * rgb.b,
+                            -0.1245505 * rgb.r + 1.1328999 * rgb.g - 0.0083494 * rgb.b,
+                            -0.0181508 * rgb.r - 0.1005789 * rgb.g + 1.1187297 * rgb.b);
+             }
+-            enc = pow(clamp(rgb, 0.0, 1.0), vec3(P.tm_cfg.y));
++            enc = sdr_gamma(rgb);
+         }
+     }
+     // XRGB8888 or XRGB2101010, per OUTBITS
