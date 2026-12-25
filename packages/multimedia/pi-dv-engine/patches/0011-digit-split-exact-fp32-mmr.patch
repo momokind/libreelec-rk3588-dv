@@ -1,23 +1,25 @@
 From: momokind <momokind2002@gmail.com>
-Subject: [PATCH] Add 5-slot packed-64bit pure-FP32 digit-split exact MMR
+Subject: [PATCH] Add 5-slot packed-64bit FP32 digit-split MMR (MMR64 + MMR96) and fix wide_tables
 
 Port and extend the radix-2^10 digit-split exact FP32 MMR arithmetic from
 LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
 (p1_chroma.frag) and host table builder (pi_engine.c):
-- Decompose each channel's 64-bit univariate LUTs (+ constant folded into
-  axis 0) into 5 radix-1024 digits packed into 2 uint32 words per channel,
-  Cb/Cr interleaved in RGBA32UI at T_DIGIT (12288 words, T_WORDS = 40112;
+- Decompose each channel's univariate LUTs (+ constant on axis 0) into 5
+  radix-1024 digits packed into 2 uint32 words interleaved Cb/Cr at T_DIGIT
+  (u0..u3 = 4x10 bits, u4 = 24-bit signed split across w0[31:30] and w1[31:10];
   only 3 texelFetches total for both channels when DUAL != 0).
 - Decompose 3rd-order cross coefficients into 4 signed radix-1024 floats
-  (c0..c2 in [-512, 511], c3 in [-8, 8]) in Params.cd[24], and split 20-bit
+  (c0..c2 in [-512, 511], c3 = rest) in Params.cd[24], and split 20-bit
   cross features into (h, l) in pure FP32.
-- Covers the entire int32_t coefficient range and |S_uni| < 2^61 (including
-  extreme Profile 7 FEL discs such as Transformers 2 that break split_ok)
-  with every fp32 accumulator unconditionally < 2^24, giving bit-exact
-  64-bit results via map16() with zero 64-bit integer emulation.
+- Support MMR64_LUT, MMR96/MMR128 (up to ~40-bit coefficients and |S| < 2^64,
+  evaluating the exact 128-bit univariate LUT directly from mmr_params on CPU),
+  and Route 3 piece_params, reusing the same prewarmed DUAL P1 pipeline across
+  MMR64_LUT <-> MMR96 scene cuts with zero 64-bit/128-bit integer emulation.
+- Fix upstream wide_tables() bug where mixed MMR64_LUT + MMR96/128 frames left
+  T_WIDE zeroed for the MMR64_LUT channel (producing Cb=0 or Cr=0 green flashes).
 
---- a/engine/pi_engine.c	2026-12-25 23:06:58
-+++ b/engine/pi_engine.c	2026-12-25 23:43:15
+--- a/engine/pi_engine.c
++++ b/engine/pi_engine.c
 @@ -63,9 +63,12 @@
  
  /* The per-frame tables (common.glsl T_*), 32-bit words: luma mapping (+8),
@@ -62,7 +64,7 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
  /* EL upscales whose vertical filter P1 does (the vertical pairs): Annex B.
   * Bicubic's 2 column pairs are cheaper filtered in P2, and Lanczos-3's
   * 6-tap costs P1 about what it saves P2. */
-@@ -234,7 +238,7 @@
+@@ -234,13 +238,13 @@
  
  /* What the tables of one planner generation lead to (prepare). */
  struct route {
@@ -71,6 +73,13 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
      uint32_t mode, guard, order[2];
  };
  
+ enum {   /* warnings, each once per engine */
+     W_PLAN = 1, W_GUARD = 2, W_INPUT = 4, W_PIPELINE = 8, W_IMPORT = 16, W_PLANNER = 32, W_RPU = 64,
+-    W_OVERLAY = 128,
++    W_OVERLAY = 128, W_WIDE = 256,
+ };
+ 
+ struct pi_engine {
 @@ -447,8 +451,8 @@
      switch (m) {
      case PI_MMR_FLOAT: return "float";
@@ -109,16 +118,24 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
                  q->c32[ch * 3 + o][k] = (int32_t)(uint32_t)(uint64_t)v;   /* the low word: it wraps */
                  q->cs[ch * 3 + o][k] = (float)((double)v / 4294967296.0);
                  q->cf[ch * 3 + o][k] = (float)((double)v * scale);
-@@ -2236,6 +2242,68 @@
+@@ -2236,6 +2242,113 @@
   * (every partial sum is within m); the final subtraction um. About 19um:
   * 32um < 0.5 keeps 1.7x room. Returns 0 where the bound fails for channel
   * c's largest magnitudes: the frame then checks each sample (the guard). */
 +/* 5-slot packed-64bit digit-split exact FP32 MMR (p1_chroma.frag mmr_digit):
 + * decomposes each channel's univariate LUTs (+ constant on axis 0) into 5
-+ * radix-1024 digits packed into 2 uint32 words interleaved Cb/Cr at T_DIGIT,
++ * radix-1024 digits packed into 2 uint32 words interleaved Cb/Cr at T_DIGIT
++ * (u0..u3 = 4x10 bits, u4 = 24-bit signed split across w0[31:30] and w1[31:10]),
 + * and cross coefficients into 4 signed radix-1024 floats (c0..c2 in [-512, 511],
-+ * c3 = rest). Covers all int32_t coefficients and |S_uni| < 2^61 with exact
-+ * < 2^24 fp32 accumulators. */
++ * c3 = rest). Handles MMR64_LUT, MMR96/MMR128 (up to ~40-bit coefficients and
++ * |S| < 2^64), and Route 3 piece_params with exact < 2^24 fp32 accumulators. */
++static __int128 words128(const uint32_t w[4])
++{
++    unsigned __int128 u = (unsigned __int128)w[0] | ((unsigned __int128)w[1] << 32) |
++                          ((unsigned __int128)w[2] << 64) | ((unsigned __int128)w[3] << 96);
++    return (__int128)u;
++}
++
 +static int64_t low10_128(__int128 *v)
 +{
 +    int64_t lo = (int64_t)((unsigned __int128)*v & 1023u);
@@ -126,59 +143,96 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
 +    return lo;
 +}
 +
-+static int digit_fill_channel(struct params *q, uint32_t *t, unsigned c, const int64_t cross[3][4])
++static int digit_fill_channel(struct params *q, uint32_t *t, unsigned c, const uint32_t *pw,
++                              const int64_t cross64[3][4])
 +{
-+    int64_t constant = (int64_t)((uint64_t)q->const64[c][1] << 32 | q->const64[c][0]);
++    __int128 constant = pw ? words128(pw + 8)
++                           : (__int128)(int64_t)((uint64_t)q->const64[c][1] << 32 | q->const64[c][0]);
++    unsigned order = pw ? pw[0] : 3u;
++    if (order > 3u)
++        return 0;
++    __int128 ucoef[3][3] = {0};
++    if (pw) {
++        for (unsigned o = 0; o < order; o++)
++            for (unsigned axis = 0; axis < 3; axis++)
++                ucoef[axis][o] = words128(pw + 12 + 4 * (7 * o + axis));
++    }
 +    int64_t max_u4[3] = {0, 0, 0};
 +    for (int axis = 0; axis < 3; axis++) {
-+        for (int i = 0; i < 1024; i++) {
-+            const uint32_t *w = t + T_LUT64 + (axis * 1024 + i) * 4 + c * 2;
-+            int64_t lv = (int64_t)((uint64_t)w[1] << 32 | w[0]);
-+            __int128 sum = (__int128)lv + (axis == 0 ? (__int128)constant : 0);
++        uint32_t lo = pw ? pw[2 + 2 * axis] : 0u;
++        uint32_t hi = pw ? pw[3 + 2 * axis] : 1023u;
++        for (uint32_t i = 0; i < 1024u; i++) {
++            __int128 lv = 0;
++            if (pw) {
++                uint64_t sample = i < lo ? lo : (i > hi ? hi : i);
++                uint64_t first = sample << 10, feat = first;
++                for (unsigned o = 0; o < order; o++) {
++                    lv += ucoef[axis][o] * (__int128)feat;
++                    feat = (first * feat) >> 20;
++                }
++            } else {
++                const uint32_t *w = t + T_LUT64 + (axis * 1024 + (int)i) * 4 + c * 2;
++                lv = (__int128)(int64_t)((uint64_t)w[1] << 32 | w[0]);
++            }
++            __int128 sum = lv + (axis == 0 ? constant : 0);
 +            uint32_t u0 = (uint32_t)low10_128(&sum);
 +            uint32_t u1 = (uint32_t)low10_128(&sum);
 +            uint32_t u2 = (uint32_t)low10_128(&sum);
 +            uint32_t u3 = (uint32_t)low10_128(&sum);
-+            if (sum < -(1 << 21) || sum >= (1 << 21))
++            if (sum < -(1 << 23) || sum >= (1 << 23))
 +                return 0;
 +            int64_t u4 = (int64_t)sum;
 +            int64_t au4 = u4 < 0 ? -u4 : u4;
 +            if (au4 > max_u4[axis])
 +                max_u4[axis] = au4;
-+            uint32_t *dst = t + T_DIGIT + (axis * 1024 + i) * 4 + c * 2;
-+            dst[0] = u0 | (u1 << 10) | (u2 << 20);
-+            dst[1] = u3 | ((uint32_t)(uint64_t)u4 << 10);
++            uint32_t u4_lo = (uint32_t)(uint64_t)u4 & 3u;
++            int32_t u4_hi = (int32_t)((u4 - (int64_t)u4_lo) / 4);
++            uint32_t *dst = t + T_DIGIT + (axis * 1024 + (int)i) * 4 + c * 2;
++            dst[0] = u0 | (u1 << 10) | (u2 << 20) | (u4_lo << 30);
++            dst[1] = u3 | ((uint32_t)u4_hi << 10);
 +        }
 +    }
-+    int64_t sum_c3 = 0;
-+    for (int o = 0; o < 3; o++) {
-+        for (int k = 0; k < 4; k++) {
-+            __int128 rest = cross[o][k];
++    int64_t sum_c[4] = {0, 0, 0, 0};
++    for (unsigned o = 0; o < 3; o++) {
++        for (unsigned k = 0; k < 4; k++) {
++            __int128 rest = pw ? (o < order ? words128(pw + 12 + 4 * (7 * o + k + 3)) : 0)
++                               : (__int128)cross64[o][k];
 +            rest += 512;
 +            int64_t c0 = low10_128(&rest) - 512;
 +            rest += 512;
 +            int64_t c1 = low10_128(&rest) - 512;
 +            rest += 512;
 +            int64_t c2 = low10_128(&rest) - 512;
-+            if (rest < -8 || rest > 8)
++            if (rest < -16384 || rest > 16384)
 +                return 0;
 +            int64_t c3 = (int64_t)rest;
 +            q->cd[c * 12 + o * 4 + 0][k] = (float)c0;
 +            q->cd[c * 12 + o * 4 + 1][k] = (float)c1;
 +            q->cd[c * 12 + o * 4 + 2][k] = (float)c2;
 +            q->cd[c * 12 + o * 4 + 3][k] = (float)c3;
-+            sum_c3 += c3 < 0 ? -c3 : c3;
++            sum_c[0] += c0 < 0 ? -c0 : c0;
++            sum_c[1] += c1 < 0 ? -c1 : c1;
++            sum_c[2] += c2 < 0 ? -c2 : c2;
++            sum_c[3] += c3 < 0 ? -c3 : c3;
 +        }
 +    }
-+    /* a0..a3 worst cases are <= 12.6M < 2^24 unconditionally for |c0..c2| <= 512, |c3| <= 8 */
-+    int64_t a4_max = max_u4[0] + max_u4[1] + max_u4[2] + sum_c3 * 1023 + 16384;
-+    return a4_max < (1 << 23);
++    int64_t a0_max = 3 * 1023 + sum_c[0] * 1023;
++    int64_t k0_max = (a0_max + 1023) / 1024;
++    int64_t a1_max = 3 * 1023 + (sum_c[1] + sum_c[0]) * 1023 + k0_max;
++    int64_t k1_max = (a1_max + 1023) / 1024;
++    int64_t a2_max = 3 * 1023 + (sum_c[2] + sum_c[1]) * 1023 + k1_max;
++    int64_t k2_max = (a2_max + 1023) / 1024;
++    int64_t a3_max = 3 * 1023 + (sum_c[3] + sum_c[2]) * 1023 + k2_max;
++    int64_t k3_max = (a3_max + 1023) / 1024;
++    int64_t a4_max = max_u4[0] + max_u4[1] + max_u4[2] + sum_c[3] * 1023 + k3_max;
++    return a0_max < (1 << 24) && a1_max < (1 << 24) && a2_max < (1 << 24) && a3_max < (1 << 24) &&
++           a4_max < (1 << 24);
 +}
 +
  static int split_ok(const struct pi_engine *e, const struct params *q, const uint32_t *t, unsigned c)
  {
      double m = fabs((double)(int64_t)((uint64_t)q->const64[c][1] << 32 | q->const64[c][0]));
-@@ -2312,6 +2380,8 @@
+@@ -2312,6 +2425,8 @@
      q->pk[2] = p->mmr_params[1][1];
      rt->mode = e->o.mmr;
      int split = rt->mode == PI_MMR_SPLIT || rt->mode == PI_MMR_EXACT, force_wide = e->o.measure & PI_MEASURE_FORCE_WIDE;
@@ -187,35 +241,47 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
      for (unsigned c = 0; c < 2; c++) {
          const uint32_t *pw = p->mmr_params[c];
          for (int k = 0; k < 3; k++) {
-@@ -2327,9 +2397,12 @@
-         }
+@@ -2321,16 +2436,19 @@
+         unsigned kind = p->chroma_kind[c];
+         if (kind == DVVK_CHROMA_POLY)
+             continue;
+-        if (kind != DVVK_CHROMA_MMR64_LUT || force_wide) {
++        if (kind != DVVK_CHROMA_MMR64_LUT || force_wide)
+             rt->wide = 1;
+-            wide_tables(p, c, t);
+-        }
          q->const64[c][0] = pw[8];
          q->const64[c][1] = pw[9];
-+        int64_t cross[3][4];
          for (unsigned o = 0; o < 3; o++)
--            for (unsigned k = 0; k < 4; k++)
-+            for (unsigned k = 0; k < 4; k++) {
+             for (unsigned k = 0; k < 4; k++)
                  q->c32[c * 3 + o][k] = o < pw[0] ? (int32_t)pw[12 + 28 * o + 4 * (k + 3)] : 0;
-+                cross[o][k] = q->c32[c * 3 + o][k];
-+            }
          float_mmr(p, c, q, (float *)(t + T_LUTF));
-         if (kind != DVVK_CHROMA_MMR64_LUT)
-             continue;
-@@ -2343,25 +2416,44 @@
-         for (int o = 0; o < 3; o++)
-             for (int k = 0; k < 4; k++)
-                 q->cs[c * 3 + o][k] = (float)(q->c32[c * 3 + o][k] / 4294967296.0);
-+        if (want_digit && !rt->wide) {
++        if (want_digit && !force_wide) {
 +            digit_any = 1;
-+            if (!digit_fill_channel(q, t, c, cross))
++            if (!digit_fill_channel(q, t, c, pw, NULL))
 +                digit_all = 0;
 +        }
+         if (kind != DVVK_CHROMA_MMR64_LUT)
+             continue;
+         for (int k = 0; k < 3; k++)
+@@ -2346,22 +2464,47 @@
          if (split && !rt->wide && !split_ok(e, q, t, c))
              rt->guard = 1;
      }
-+    if (want_digit && !rt->single && !rt->piece && !rt->wide && digit_any && digit_all) {
++    if (want_digit && !rt->single && !rt->piece && !force_wide && digit_any && digit_all) {
 +        rt->digit = 1;
++        rt->wide = 0;
 +        rt->guard = 0;
++    } else if (rt->wide) {
++        /* Populate T_WIDE for every non-POLY channel so mixed MMR64_LUT + MMR96/128
++         * never reads zeroed T_WIDE words for the MMR64_LUT channel. */
++        for (unsigned c = 0; c < 2; c++)
++            if (p->chroma_kind[c] != DVVK_CHROMA_POLY)
++                wide_tables(p, c, t);
++        rt->guard = 0;
++        WARN_ONCE(e, W_WIDE, "MMR wide fallback (128-bit): kinds %u/%u, denoms %u/%u, orders %u/%u",
++                  p->chroma_kind[0], p->chroma_kind[1], p->mmr_params[0][1], p->mmr_params[1][1],
++                  p->mmr_params[0][0], p->mmr_params[1][0]);
 +    }
      /* Route 3, one piece per chroma channel: pass 1's MMR in the stream's
       * mode. Where the split's bound fails, its guard's fallback, emulated
@@ -228,8 +294,8 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
 +    int64_t piece_cross[2][3][4] = {0};
 +    if (rt->piece && !(e->o.measure & PI_MEASURE_PIECE_GENERAL) &&
 +        piece_params(p, q, t, rt->order, &fits32, piece_cross)) {
-+        int dok = want_digit && digit_fill_channel(q, t, 0, piece_cross[0]) &&
-+                  digit_fill_channel(q, t, 1, piece_cross[1]);
++        int dok = want_digit && digit_fill_channel(q, t, 0, NULL, piece_cross[0]) &&
++                  digit_fill_channel(q, t, 1, NULL, piece_cross[1]);
 +        if (dok) {
 +            rt->digit = 1;
 +            rt->guard = 0;
@@ -252,7 +318,23 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
      memcpy(e->sig, sig, sizeof(sig));
      e->tables_gen = p->tables_generation;
      e->have_tables = 1;
-@@ -2628,6 +2720,7 @@
+@@ -2601,9 +2744,14 @@
+     if (!rt->single && !rt->piece) {   /* the FEL selectors */
+         k1[K1_MODE] = rt->mode;
+         k1[K1_METHOD] = p->chroma_phase;
+-        k1[K1_DUAL] = p->dual;
++        int digit_dual = rt->digit && p->chroma_kind[0] != DVVK_CHROMA_POLY &&
++                         p->chroma_kind[1] != DVVK_CHROMA_POLY &&
++                         !memcmp(p->mmr_params[0] + 2, p->mmr_params[1] + 2, 6 * sizeof(uint32_t));
++        k1[K1_DUAL] = digit_dual ? 1u : p->dual;
+         for (int c = 0; c < 2; c++) {
+             uint32_t kind = p->chroma_kind[c];
++            if (rt->digit && kind != DVVK_CHROMA_POLY)
++                kind = DVVK_CHROMA_MMR64_LUT;
+             k1[K1_KIND0 + c] = kind == DVVK_CHROMA_MMR64_LUT && (e->o.measure & PI_MEASURE_FORCE_WIDE) ? DVVK_CHROMA_MMR128 : kind;
+             k1[K1_ORDER0 + c] = p->mmr_params[c][0];
+         }
+@@ -2628,6 +2776,7 @@
      k1[K1_ELOUT] = (e->o.measure & PI_MEASURE_EL_OUT) != 0;
      k1[K1_QUAD] = e->quad && !(e->o.measure & PI_MEASURE_NO_QUAD);
      k1[K1_NV15] = (uint32_t)nv15;
@@ -260,8 +342,8 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
      if (k1[K1_MODE] == PI_MMR_SPLIT || k1[K1_MODE] == PI_MMR_EXACT)
          k1[K1_GUARD] = rt->guard;
      memset(k2, 0, K2_N * 4);
---- a/engine/shaders/common.glsl	2026-12-25 23:05:20
-+++ b/engine/shaders/common.glsl	2026-12-25 23:43:14
+--- a/engine/shaders/common.glsl
++++ b/engine/shaders/common.glsl
 @@ -36,15 +36,16 @@
      vec4 oinv;         // P2: 1 / w, 1 / h (the overlay's texture coordinates)
      vec4 tm_ycc[3];    // P2 non-tunnel: ycc_to_rgb rows (.xyz) and ycc_to_rgb_offset (.w)
@@ -282,8 +364,8 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
  
  // The BL luma as R32UI (NV15) and RG32UI (SAND word pairs: sand_even2).
  layout(binding = 3) uniform usamplerBuffer bl_y;
---- a/engine/shaders/p1_chroma.frag	2026-12-25 23:05:20
-+++ b/engine/shaders/p1_chroma.frag	2026-12-25 23:43:15
+--- a/engine/shaders/p1_chroma.frag
++++ b/engine/shaders/p1_chroma.frag
 @@ -65,6 +65,10 @@
  // Measurement only (pi_options.measure PI_MEASURE_EL_OUT): the dual route
  // writes the upscaled EL chroma as its chroma.
@@ -318,7 +400,7 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
 +void digit_unpack(uvec2 w, out vec4 a03, out float a4)
 +{
 +    a03 = vec4(float(w.x & 1023u), float((w.x >> 10u) & 1023u), float((w.x >> 20u) & 1023u), float(w.y & 1023u));
-+    a4 = float(int(w.y) >> 10);
++    a4 = float(int((uint(int(w.y) >> 10) << 2u) | (w.x >> 30u)));
 +}
 +
 +void digit_features(uvec3 s, uint order, out vec4 h0, out vec4 l0, out vec4 h1, out vec4 l1, out vec4 h2, out vec4 l2)
@@ -408,7 +490,7 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
 +    int w4 = int(a4 + k3);
 +    uint lo = r0 | (r1 << 10u) | (r2 << 20u) | (r3 << 30u);
 +    uint hi = (r3 >> 2u) | (uint(w4) << 8u);
-+    return map16(uvec2(lo, hi), shift);
++    return w4 < 0 ? 0u : w4 >= 8388608 ? 65535u : map16(uvec2(lo, hi), shift);
 +}
 +
 +uvec2 mmr_digit(uvec3 s0, uvec3 s1, bool both)
@@ -437,12 +519,14 @@ LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
  // The chroma mapping of both channels plus the residual r: 12-bit codes.
  uvec2 mmr(uvec3 s0, uvec3 s1, bool both, ivec2 r)
  {
-@@ -396,6 +535,8 @@
+@@ -394,7 +533,9 @@
+     if (MMR_MODE == 0u) {
+         vec2 mag;
          m = q16(mmr_float_mag(s0, s1, both, false, mag));
-     } else if (WIDE)
-         m = mmr_wide(s0, s1);
-+    else if (DIGIT != 0u && (MMR_MODE == 3u || MMR_MODE == 4u))
+-    } else if (WIDE)
++    } else if (DIGIT != 0u && (MMR_MODE == 3u || MMR_MODE == 4u))
 +        m = mmr_digit(s0, s1, both);
++    else if (WIDE)
+         m = mmr_wide(s0, s1);
      else if (MMR_MODE == 3u)
          m = split_guarded(s0, s1, both);
-     else if (MMR_MODE == 4u) {
