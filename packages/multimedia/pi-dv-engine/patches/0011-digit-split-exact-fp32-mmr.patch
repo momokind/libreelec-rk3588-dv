@@ -1,27 +1,23 @@
 From: momokind <momokind2002@gmail.com>
-Subject: [PATCH] Add pure-FP32 digit-split exact MMR to avoid 64-bit emulation
+Subject: [PATCH] Add 5-slot packed-64bit pure-FP32 digit-split exact MMR
 
-Port the radix-2^10 digit-split exact FP32 MMR arithmetic from
+Port and extend the radix-2^10 digit-split exact FP32 MMR arithmetic from
 LibreELEC-Hades (libplacebo-9994) into pi-dv-engine's P1 chroma pass
 (p1_chroma.frag) and host table builder (pi_engine.c):
 - Decompose each channel's 64-bit univariate LUTs (+ constant folded into
-  axis 0) into 4 exact radix-1024 floats stored at T_DIGIT in the existing
-  tables buffer (RGBA32UI view, binding 10; total T_WORDS = 52400 <= 65536).
-- Decompose 3rd-order cross coefficients into 3 signed radix-1024 floats
-  (c0, c1 in [-512, 511], c2 = rest) in Params.cd[18], and split 20-bit
+  axis 0) into 5 radix-1024 digits packed into 2 uint32 words per channel,
+  Cb/Cr interleaved in RGBA32UI at T_DIGIT (12288 words, T_WORDS = 40112;
+  only 3 texelFetches total for both channels when DUAL != 0).
+- Decompose 3rd-order cross coefficients into 4 signed radix-1024 floats
+  (c0..c2 in [-512, 511], c3 in [-8, 8]) in Params.cd[24], and split 20-bit
   cross features into (h, l) in pure FP32.
-- Verify exact worst-case bounds |a.z|, |a.w| < 2^24 on CPU before setting
-  specialisation constant DIGIT = 1 (constant_id 17), guaranteeing zero
-  rounding error across all partial sums and bit-exact 64-bit results via
-  map16() for any coef_log2_denom.
-
-When enabled in PI_MMR_EXACT and PI_MMR_SPLIT (both FEL and Route 3
-single-layer MMR), PanVK dead-code-eliminates mmr_exact64/umulExtended/
-uaddCarry completely, avoiding Mali-G610 64-bit emulation stalls and
-momentary green flashes on heavy Profile 7 FEL streams.
+- Covers the entire int32_t coefficient range and |S_uni| < 2^61 (including
+  extreme Profile 7 FEL discs such as Transformers 2 that break split_ok)
+  with every fp32 accumulator unconditionally < 2^24, giving bit-exact
+  64-bit results via map16() with zero 64-bit integer emulation.
 
 --- a/engine/pi_engine.c	2026-12-25 23:06:58
-+++ b/engine/pi_engine.c	2026-12-25 23:10:13
++++ b/engine/pi_engine.c	2026-12-25 23:43:15
 @@ -63,9 +63,12 @@
  
  /* The per-frame tables (common.glsl T_*), 32-bit words: luma mapping (+8),
@@ -29,11 +25,11 @@ momentary green flashes on heavy Profile 7 FEL streams.
 - * tables, the 128-bit MMR parameters (2 channels x 22 x 4 words). */
 -enum { T_MAP = 0, T_RES = 1024, T_CMAP = 4096, T_LUTF = 6144, T_LUT64 = 12288, T_SINGLE = 24576, T_WIDE = 27648 };
 -enum { WIDE_WORDS = 22 * 4, T_WORDS = T_WIDE + 2 * WIDE_WORDS };
-+ * tables, 128-bit MMR parameters (2 channels x 22 x 4 words), and digit-split
-+ * exact FP32 MMR LUTs (2 channels x 3 axes x 1024 x 4 floats). */
++ * tables, 128-bit MMR parameters (2 channels x 22 x 4 words), and packed 64-bit
++ * interleaved 5-slot digit-split exact FP32 MMR LUTs (3 axes x 1024 x 4 words). */
 +enum { T_MAP = 0, T_RES = 1024, T_CMAP = 4096, T_LUTF = 6144, T_LUT64 = 12288, T_SINGLE = 24576, T_WIDE = 27648,
 +       T_DIGIT = 27824 };
-+enum { WIDE_WORDS = 22 * 4, DIGIT_WORDS = 2 * 3 * 1024 * 4, T_WORDS = T_DIGIT + DIGIT_WORDS };
++enum { WIDE_WORDS = 22 * 4, DIGIT_WORDS = 3 * 1024 * 4, T_WORDS = T_DIGIT + DIGIT_WORDS };
 +_Static_assert(T_WIDE + 2 * WIDE_WORDS == T_DIGIT, "T_DIGIT immediately follows T_WIDE");
  _Static_assert(T_WORDS % 4 == 0, "the tables are also an RGBA32UI buffer");
  
@@ -42,10 +38,10 @@ momentary green flashes on heavy Profile 7 FEL streams.
      float tm_lms[3][4];
      float tm_eetf[4];
      float tm_cfg[4];
-+    float cd[18][4];
++    float cd[24][4];
  };
 -_Static_assert(sizeof(struct params) == 1536, "common.glsl Params");
-+_Static_assert(sizeof(struct params) == 1824, "common.glsl Params");
++_Static_assert(sizeof(struct params) == 1920, "common.glsl Params");
  _Static_assert(offsetof(struct params, oc) == 1232, "common.glsl Params");
  _Static_assert(offsetof(struct params, c32) == 208, "common.glsl Params");
  _Static_assert(offsetof(struct params, packets) == 592, "common.glsl Params");
@@ -113,13 +109,16 @@ momentary green flashes on heavy Profile 7 FEL streams.
                  q->c32[ch * 3 + o][k] = (int32_t)(uint32_t)(uint64_t)v;   /* the low word: it wraps */
                  q->cs[ch * 3 + o][k] = (float)((double)v / 4294967296.0);
                  q->cf[ch * 3 + o][k] = (float)((double)v * scale);
-@@ -2236,6 +2242,62 @@
+@@ -2236,6 +2242,68 @@
   * (every partial sum is within m); the final subtraction um. About 19um:
   * 32um < 0.5 keeps 1.7x room. Returns 0 where the bound fails for channel
   * c's largest magnitudes: the frame then checks each sample (the guard). */
-+/* Digit-split exact FP32 MMR (p1_chroma.frag mmr_digit): decomposes each
-+ * channel's univariate LUTs (+ constant on axis 0) and cross coefficients into
-+ * exact radix-1024 floats, and proves worst-case |a.z|, |a.w| < 2^24. */
++/* 5-slot packed-64bit digit-split exact FP32 MMR (p1_chroma.frag mmr_digit):
++ * decomposes each channel's univariate LUTs (+ constant on axis 0) into 5
++ * radix-1024 digits packed into 2 uint32 words interleaved Cb/Cr at T_DIGIT,
++ * and cross coefficients into 4 signed radix-1024 floats (c0..c2 in [-512, 511],
++ * c3 = rest). Covers all int32_t coefficients and |S_uni| < 2^61 with exact
++ * < 2^24 fp32 accumulators. */
 +static int64_t low10_128(__int128 *v)
 +{
 +    int64_t lo = (int64_t)((unsigned __int128)*v & 1023u);
@@ -130,27 +129,28 @@ momentary green flashes on heavy Profile 7 FEL streams.
 +static int digit_fill_channel(struct params *q, uint32_t *t, unsigned c, const int64_t cross[3][4])
 +{
 +    int64_t constant = (int64_t)((uint64_t)q->const64[c][1] << 32 | q->const64[c][0]);
-+    int64_t max_u3[3] = {0, 0, 0};
++    int64_t max_u4[3] = {0, 0, 0};
 +    for (int axis = 0; axis < 3; axis++) {
 +        for (int i = 0; i < 1024; i++) {
 +            const uint32_t *w = t + T_LUT64 + (axis * 1024 + i) * 4 + c * 2;
 +            int64_t lv = (int64_t)((uint64_t)w[1] << 32 | w[0]);
 +            __int128 sum = (__int128)lv + (axis == 0 ? (__int128)constant : 0);
-+            float u[4];
-+            u[0] = (float)low10_128(&sum);
-+            u[1] = (float)low10_128(&sum);
-+            u[2] = (float)low10_128(&sum);
-+            if (sum < -16777215 || sum > 16777215)
++            uint32_t u0 = (uint32_t)low10_128(&sum);
++            uint32_t u1 = (uint32_t)low10_128(&sum);
++            uint32_t u2 = (uint32_t)low10_128(&sum);
++            uint32_t u3 = (uint32_t)low10_128(&sum);
++            if (sum < -(1 << 21) || sum >= (1 << 21))
 +                return 0;
-+            int64_t u3 = (int64_t)sum;
-+            int64_t au3 = u3 < 0 ? -u3 : u3;
-+            if (au3 > max_u3[axis])
-+                max_u3[axis] = au3;
-+            u[3] = (float)u3;
-+            memcpy(t + T_DIGIT + ((c * 3u + (unsigned)axis) * 1024u + (unsigned)i) * 4u, u, sizeof(u));
++            int64_t u4 = (int64_t)sum;
++            int64_t au4 = u4 < 0 ? -u4 : u4;
++            if (au4 > max_u4[axis])
++                max_u4[axis] = au4;
++            uint32_t *dst = t + T_DIGIT + (axis * 1024 + i) * 4 + c * 2;
++            dst[0] = u0 | (u1 << 10) | (u2 << 20);
++            dst[1] = u3 | ((uint32_t)(uint64_t)u4 << 10);
 +        }
 +    }
-+    int64_t sum_c1 = 0, sum_c2 = 0;
++    int64_t sum_c3 = 0;
 +    for (int o = 0; o < 3; o++) {
 +        for (int k = 0; k < 4; k++) {
 +            __int128 rest = cross[o][k];
@@ -158,25 +158,27 @@ momentary green flashes on heavy Profile 7 FEL streams.
 +            int64_t c0 = low10_128(&rest) - 512;
 +            rest += 512;
 +            int64_t c1 = low10_128(&rest) - 512;
-+            if (rest < -16384 || rest > 16384)
++            rest += 512;
++            int64_t c2 = low10_128(&rest) - 512;
++            if (rest < -8 || rest > 8)
 +                return 0;
-+            int64_t c2 = (int64_t)rest;
-+            q->cd[c * 9 + o * 3 + 0][k] = (float)c0;
-+            q->cd[c * 9 + o * 3 + 1][k] = (float)c1;
-+            q->cd[c * 9 + o * 3 + 2][k] = (float)c2;
-+            sum_c1 += c1 < 0 ? -c1 : c1;
-+            sum_c2 += c2 < 0 ? -c2 : c2;
++            int64_t c3 = (int64_t)rest;
++            q->cd[c * 12 + o * 4 + 0][k] = (float)c0;
++            q->cd[c * 12 + o * 4 + 1][k] = (float)c1;
++            q->cd[c * 12 + o * 4 + 2][k] = (float)c2;
++            q->cd[c * 12 + o * 4 + 3][k] = (float)c3;
++            sum_c3 += c3 < 0 ? -c3 : c3;
 +        }
 +    }
-+    int64_t az_max = 3069 + 12285 + (sum_c1 + sum_c2) * 1023;
-+    int64_t aw_max = max_u3[0] + max_u3[1] + max_u3[2] + sum_c2 * 1023 + (az_max / 1024) + 2;
-+    return az_max < 16777216 && aw_max < 16777216;
++    /* a0..a3 worst cases are <= 12.6M < 2^24 unconditionally for |c0..c2| <= 512, |c3| <= 8 */
++    int64_t a4_max = max_u4[0] + max_u4[1] + max_u4[2] + sum_c3 * 1023 + 16384;
++    return a4_max < (1 << 23);
 +}
 +
  static int split_ok(const struct pi_engine *e, const struct params *q, const uint32_t *t, unsigned c)
  {
      double m = fabs((double)(int64_t)((uint64_t)q->const64[c][1] << 32 | q->const64[c][0]));
-@@ -2312,6 +2374,8 @@
+@@ -2312,6 +2380,8 @@
      q->pk[2] = p->mmr_params[1][1];
      rt->mode = e->o.mmr;
      int split = rt->mode == PI_MMR_SPLIT || rt->mode == PI_MMR_EXACT, force_wide = e->o.measure & PI_MEASURE_FORCE_WIDE;
@@ -185,7 +187,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
      for (unsigned c = 0; c < 2; c++) {
          const uint32_t *pw = p->mmr_params[c];
          for (int k = 0; k < 3; k++) {
-@@ -2327,9 +2391,12 @@
+@@ -2327,9 +2397,12 @@
          }
          q->const64[c][0] = pw[8];
          q->const64[c][1] = pw[9];
@@ -199,7 +201,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
          float_mmr(p, c, q, (float *)(t + T_LUTF));
          if (kind != DVVK_CHROMA_MMR64_LUT)
              continue;
-@@ -2343,25 +2410,44 @@
+@@ -2343,25 +2416,44 @@
          for (int o = 0; o < 3; o++)
              for (int k = 0; k < 4; k++)
                  q->cs[c * 3 + o][k] = (float)(q->c32[c * 3 + o][k] / 4294967296.0);
@@ -250,7 +252,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
      memcpy(e->sig, sig, sizeof(sig));
      e->tables_gen = p->tables_generation;
      e->have_tables = 1;
-@@ -2628,6 +2714,7 @@
+@@ -2628,6 +2720,7 @@
      k1[K1_ELOUT] = (e->o.measure & PI_MEASURE_EL_OUT) != 0;
      k1[K1_QUAD] = e->quad && !(e->o.measure & PI_MEASURE_NO_QUAD);
      k1[K1_NV15] = (uint32_t)nv15;
@@ -259,7 +261,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
          k1[K1_GUARD] = rt->guard;
      memset(k2, 0, K2_N * 4);
 --- a/engine/shaders/common.glsl	2026-12-25 23:05:20
-+++ b/engine/shaders/common.glsl	2026-12-25 23:09:33
++++ b/engine/shaders/common.glsl	2026-12-25 23:43:14
 @@ -36,15 +36,16 @@
      vec4 oinv;         // P2: 1 / w, 1 / h (the overlay's texture coordinates)
      vec4 tm_ycc[3];    // P2 non-tunnel: ycc_to_rgb rows (.xyz) and ycc_to_rgb_offset (.w)
@@ -268,7 +270,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
 -    vec4 tm_cfg;       // P2 non-tunnel: (target_peak_norm, inv_gamma, flags, minLum)
 +    vec4 tm_eetf;      // P2 non-tunnel: BT.2390 EETF (LB, inv_span, maxLum, KS) in PQ domain
 +    vec4 tm_cfg;       // P2 non-tunnel: (inv_peak, span, 0, inv_1mks)
-+    vec4 cd[18];       // P1 digit-split exact FP32 MMR: [c * 9 + o * 3 + part], c0/c1/c2 for k = 3..6
++    vec4 cd[24];       // P1 digit-split exact FP32 MMR: [c * 12 + o * 4 + part], c0..c3 for k = 3..6
  } P;
  
  // The per-frame tables (pi_engine.c T_*), 32-bit words.
@@ -281,7 +283,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
  // The BL luma as R32UI (NV15) and RG32UI (SAND word pairs: sand_even2).
  layout(binding = 3) uniform usamplerBuffer bl_y;
 --- a/engine/shaders/p1_chroma.frag	2026-12-25 23:05:20
-+++ b/engine/shaders/p1_chroma.frag	2026-12-25 23:09:34
++++ b/engine/shaders/p1_chroma.frag	2026-12-25 23:43:15
 @@ -65,6 +65,10 @@
  // Measurement only (pi_options.measure PI_MEASURE_EL_OUT): the dual route
  // writes the upscaled EL chroma as its chroma.
@@ -293,20 +295,30 @@ momentary green flashes on heavy Profile 7 FEL streams.
  
  
  // P0's vertical result at EL chroma column x (clamped to the plane), row k.
-@@ -386,6 +390,110 @@
+@@ -386,6 +390,141 @@
      return v;
  }
  
 +// ---- Digit-split exact FP32 MMR (DIGIT != 0) --------------------------------
-+// Exact radix-2^10 decomposition in IEEE-754 float32 (after LibreELEC-Hades
-+// libplacebo-9994): every coefficient C = c2*2^20 + c1*2^10 + c0 (|c0|,|c1| <= 512),
-+// every 20-bit cross feature f = h*2^10 + l (0 <= h,l < 1024), and the CPU-summed
-+// univariate tables (+ constant on t = 0) are stored as 4 exact radix-1024 floats.
-+// pi_engine.c verifies worst-case |a.z|, |a.w| < 2^24, so every partial sum is an
-+// exact integer in fp32 with zero rounding and zero 64-bit integer emulation.
-+vec4 digit_lut(uint c, uint t, uint i)
++// 5-slot radix-2^10 exact decomposition in IEEE-754 float32 (covering full
++// int32_t cross coefficients and |S_uni| < 2^61):
++//   - Coefficient C = c3*2^30 + c2*2^20 + c1*2^10 + c0 (|c0..c2| <= 512, |c3| <= 2)
++//   - 20-bit cross feature f = h*2^10 + l (0 <= h,l < 1024)
++//   - Univariate LUT (+ constant on axis 0) packed into 2 uint32 words per
++//     channel, Cb/Cr interleaved in RGBA32UI at T_DIGIT (only 3 fetches total
++//     for both channels when DUAL != 0):
++//       w.x = u0 | (u1 << 10) | (u2 << 20),  w.y = u3 | (uint(u4) << 10)
++// Every radix-1024 accumulator stays strictly below 2^24, giving bit-exact
++// 64-bit results with zero 64-bit integer emulation.
++uvec4 digit_lut4(uint t, uint i)
 +{
-+    return uintBitsToFloat(texelFetch(tables128, T_DIGIT / 4 + int((c * 3u + t) * 1024u + i)));
++    return texelFetch(tables128, T_DIGIT / 4 + int(t * 1024u + i));
++}
++
++void digit_unpack(uvec2 w, out vec4 a03, out float a4)
++{
++    a03 = vec4(float(w.x & 1023u), float((w.x >> 10u) & 1023u), float((w.x >> 20u) & 1023u), float(w.y & 1023u));
++    a4 = float(int(w.y) >> 10);
 +}
 +
 +void digit_features(uvec3 s, uint order, out vec4 h0, out vec4 l0, out vec4 h1, out vec4 l1, out vec4 h2, out vec4 l2)
@@ -336,48 +348,66 @@ momentary green flashes on heavy Profile 7 FEL streams.
 +    }
 +}
 +
-+uint digit_channel(uint c, uint order, uvec3 s, vec4 h0, vec4 l0, vec4 h1, vec4 l1, vec4 h2, vec4 l2, uint shift)
++uint digit_channel(uint c, uint order, uvec2 wx, uvec2 wy, uvec2 wz, vec4 h0, vec4 l0, vec4 h1, vec4 l1, vec4 h2,
++                   vec4 l2, uint shift)
 +{
-+    vec4 a = digit_lut(c, 0u, s.x) + digit_lut(c, 1u, s.y) + digit_lut(c, 2u, s.z);
-+    uint base = c * 9u;
++    vec4 a03, t03;
++    float a4, t4;
++    digit_unpack(wx, a03, a4);
++    digit_unpack(wy, t03, t4);
++    a03 += t03;
++    a4 += t4;
++    digit_unpack(wz, t03, t4);
++    a03 += t03;
++    a4 += t4;
++    uint base = c * 12u;
 +    if (order > 0u) {
-+        vec4 c0 = P.cd[base + 0u], c1 = P.cd[base + 1u], c2 = P.cd[base + 2u];
-+        a.x += dot(c0, l0);
-+        a.y += dot(c1, l0);
-+        a.y += dot(c0, h0);
-+        a.z += dot(c2, l0);
-+        a.z += dot(c1, h0);
-+        a.w += dot(c2, h0);
++        vec4 c0 = P.cd[base + 0u], c1 = P.cd[base + 1u], c2 = P.cd[base + 2u], c3 = P.cd[base + 3u];
++        a03.x += dot(c0, l0);
++        a03.y += dot(c1, l0);
++        a03.y += dot(c0, h0);
++        a03.z += dot(c2, l0);
++        a03.z += dot(c1, h0);
++        a03.w += dot(c3, l0);
++        a03.w += dot(c2, h0);
++        a4 += dot(c3, h0);
 +    }
 +    if (order > 1u) {
-+        vec4 c0 = P.cd[base + 3u], c1 = P.cd[base + 4u], c2 = P.cd[base + 5u];
-+        a.x += dot(c0, l1);
-+        a.y += dot(c1, l1);
-+        a.y += dot(c0, h1);
-+        a.z += dot(c2, l1);
-+        a.z += dot(c1, h1);
-+        a.w += dot(c2, h1);
++        vec4 c0 = P.cd[base + 4u], c1 = P.cd[base + 5u], c2 = P.cd[base + 6u], c3 = P.cd[base + 7u];
++        a03.x += dot(c0, l1);
++        a03.y += dot(c1, l1);
++        a03.y += dot(c0, h1);
++        a03.z += dot(c2, l1);
++        a03.z += dot(c1, h1);
++        a03.w += dot(c3, l1);
++        a03.w += dot(c2, h1);
++        a4 += dot(c3, h1);
 +    }
 +    if (order > 2u) {
-+        vec4 c0 = P.cd[base + 6u], c1 = P.cd[base + 7u], c2 = P.cd[base + 8u];
-+        a.x += dot(c0, l2);
-+        a.y += dot(c1, l2);
-+        a.y += dot(c0, h2);
-+        a.z += dot(c2, l2);
-+        a.z += dot(c1, h2);
-+        a.w += dot(c2, h2);
++        vec4 c0 = P.cd[base + 8u], c1 = P.cd[base + 9u], c2 = P.cd[base + 10u], c3 = P.cd[base + 11u];
++        a03.x += dot(c0, l2);
++        a03.y += dot(c1, l2);
++        a03.y += dot(c0, h2);
++        a03.z += dot(c2, l2);
++        a03.z += dot(c1, h2);
++        a03.w += dot(c3, l2);
++        a03.w += dot(c2, h2);
++        a4 += dot(c3, h2);
 +    }
-+    float k0 = floor(a.x * (1.0 / 1024.0));
-+    uint r0 = uint(a.x - k0 * 1024.0);
-+    a.y += k0;
-+    float k1 = floor(a.y * (1.0 / 1024.0));
-+    uint r1 = uint(a.y - k1 * 1024.0);
-+    a.z += k1;
-+    float k2 = floor(a.z * (1.0 / 1024.0));
-+    uint r2 = uint(a.z - k2 * 1024.0);
-+    int w = int(a.w + k2);
-+    uint lo = r0 | (r1 << 10u) | (r2 << 20u) | (uint(w) << 30u);
-+    uint hi = uint(w >> 2);
++    float k0 = floor(a03.x * (1.0 / 1024.0));
++    uint r0 = uint(a03.x - k0 * 1024.0);
++    a03.y += k0;
++    float k1 = floor(a03.y * (1.0 / 1024.0));
++    uint r1 = uint(a03.y - k1 * 1024.0);
++    a03.z += k1;
++    float k2 = floor(a03.z * (1.0 / 1024.0));
++    uint r2 = uint(a03.z - k2 * 1024.0);
++    a03.w += k2;
++    float k3 = floor(a03.w * (1.0 / 1024.0));
++    uint r3 = uint(a03.w - k3 * 1024.0);
++    int w4 = int(a4 + k3);
++    uint lo = r0 | (r1 << 10u) | (r2 << 20u) | (r3 << 30u);
++    uint hi = (r3 >> 2u) | (uint(w4) << 8u);
 +    return map16(uvec2(lo, hi), shift);
 +}
 +
@@ -385,18 +415,21 @@ momentary green flashes on heavy Profile 7 FEL streams.
 +{
 +    vec4 h0, l0, h1, l1, h2, l2;
 +    if (both) {
++        uvec4 qx = digit_lut4(0u, s0.x), qy = digit_lut4(1u, s0.y), qz = digit_lut4(2u, s0.z);
 +        digit_features(s0, ORDER, h0, l0, h1, l1, h2, l2);
-+        return uvec2(digit_channel(0u, ORDER0, s0, h0, l0, h1, l1, h2, l2, P.pk.y + 4u),
-+                     digit_channel(1u, ORDER1, s0, h0, l0, h1, l1, h2, l2, P.pk.z + 4u));
++        return uvec2(digit_channel(0u, ORDER0, qx.xy, qy.xy, qz.xy, h0, l0, h1, l1, h2, l2, P.pk.y + 4u),
++                     digit_channel(1u, ORDER1, qx.zw, qy.zw, qz.zw, h0, l0, h1, l1, h2, l2, P.pk.z + 4u));
 +    }
 +    uint m0 = 0u, m1 = 0u;
 +    if (PIECE_FAST != 0u || KIND0 != 0u) {
 +        digit_features(s0, ORDER0, h0, l0, h1, l1, h2, l2);
-+        m0 = digit_channel(0u, ORDER0, s0, h0, l0, h1, l1, h2, l2, P.pk.y + 4u);
++        m0 = digit_channel(0u, ORDER0, digit_lut4(0u, s0.x).xy, digit_lut4(1u, s0.y).xy, digit_lut4(2u, s0.z).xy,
++                           h0, l0, h1, l1, h2, l2, P.pk.y + 4u);
 +    }
 +    if (PIECE_FAST != 0u || KIND1 != 0u) {
 +        digit_features(s1, ORDER1, h0, l0, h1, l1, h2, l2);
-+        m1 = digit_channel(1u, ORDER1, s1, h0, l0, h1, l1, h2, l2, P.pk.z + 4u);
++        m1 = digit_channel(1u, ORDER1, digit_lut4(0u, s1.x).zw, digit_lut4(1u, s1.y).zw, digit_lut4(2u, s1.z).zw,
++                           h0, l0, h1, l1, h2, l2, P.pk.z + 4u);
 +    }
 +    return uvec2(m0, m1);
 +}
@@ -404,7 +437,7 @@ momentary green flashes on heavy Profile 7 FEL streams.
  // The chroma mapping of both channels plus the residual r: 12-bit codes.
  uvec2 mmr(uvec3 s0, uvec3 s1, bool both, ivec2 r)
  {
-@@ -396,6 +504,8 @@
+@@ -396,6 +535,8 @@
          m = q16(mmr_float_mag(s0, s1, both, false, mag));
      } else if (WIDE)
          m = mmr_wide(s0, s1);
