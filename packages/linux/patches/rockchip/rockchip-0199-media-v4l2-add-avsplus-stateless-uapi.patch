@@ -26,7 +26,7 @@ such as Rockchip RK3588 AVSD-Plus.
  /*  Used in the VIDIOC_QUERYCTRL ioctl for querying controls */
 --- a/include/uapi/linux/v4l2-controls.h
 +++ b/include/uapi/linux/v4l2-controls.h
-@@ -3660,4 +3660,60 @@
+@@ -3660,4 +3660,82 @@
  	__u8  reserved3[2];
  };
  
@@ -84,6 +84,28 @@ such as Rockchip RK3588 AVSD-Plus.
 +	__u8  has_ref0;
 +	__u8  has_ref1;
 +	__u32 reserved2;
++
++	/* Second field independent picture header & slice offset */
++	__u8  has_field2;
++	__u8  field2_pic_coding_type;
++	__u8  field2_fixed_picture_qp;
++	__u8  field2_picture_qp;
++	__u8  field2_picture_reference_flag;
++	__u8  field2_no_forward_reference_flag;
++	__u8  field2_pb_field_enhanced_flag;
++	__u8  field2_skip_mode_flag;
++	__u8  field2_loop_filter_disable;
++	__s8  field2_alpha_c_offset;
++	__s8  field2_beta_offset;
++	__u8  field2_aec_enable;
++	__u8  field2_weighting_quant_flag;
++	__u8  field2_weighting_quant_model;
++	__s8  field2_chroma_quant_param_delta_cb;
++	__s8  field2_chroma_quant_param_delta_cr;
++	__u8  field2_weighting_quant_param[6];
++	__u8  reserved3[2];
++	__u32 field2_slice_offset;
++	__u32 reserved4;
 +};
 +
  #endif
@@ -149,7 +171,7 @@ such as Rockchip RK3588 AVSD-Plus.
  		*flags |= V4L2_CTRL_FLAG_READ_ONLY;
 --- a/drivers/media/v4l2-core/v4l2-ioctl.c
 +++ b/drivers/media/v4l2-core/v4l2-ioctl.c
-@@ -1516,6 +1516,7 @@
+@@ -1516,5 +1516,6 @@
  		case V4L2_PIX_FMT_HEVC:		descr = "HEVC"; break; /* aka H.265 */
  		case V4L2_PIX_FMT_HEVC_SLICE:	descr = "HEVC Parsed Slice Data"; break;
  		case V4L2_PIX_FMT_AVS2_FRAME:	descr = "AVS2 Frame"; break;

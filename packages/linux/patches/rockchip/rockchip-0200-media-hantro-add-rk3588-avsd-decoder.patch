@@ -275,7 +275,7 @@ existing VDPU2 formats, including 1080i two-field interlaced decoding.
  	.enc_offset = 0x0,
 --- /dev/null
 +++ b/drivers/media/platform/verisilicon/rockchip_vpu121_avsd_dec.c
-@@ -0,0 +1,698 @@
+@@ -0,0 +1,745 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Rockchip RK3588 AVSD-Plus (AVS1-P2 / AVS+ 1080p60 / 1080i50) stateless decoder backend
@@ -299,6 +299,7 @@ existing VDPU2 formats, including 1080i two-field interlaced decoding.
 +#define AVSD_SW01_DEC_E		BIT(0)
 +#define AVSD_SW01_DEC_IRQ	BIT(8)
 +#define AVSD_SW01_DEC_RDY_INT	BIT(12)
++#define AVSD_SW01_DEC_ERROR_INT	BIT(16)
 +
 +struct avsd_plus_regs {
 +	u32 sw00;
@@ -656,14 +657,27 @@ existing VDPU2 formats, including 1080i two-field interlaced decoding.
 +		}
 +	}
 +
-+	/* Output & reference addresses */
++	/*
++	 * Output & reference addresses (matching MPP avsd_parse.c + hal_avsd_plus.c):
++	 *   ref0_dma = dpb[0] (most recent anchor: future for B, past for P/I)
++	 *   ref1_dma = dpb[1] (older anchor: past for B, prev-past for P/I)
++	 * Hardware expects sw14/sw15 = past/forward ref and sw16/sw17 = future/backward
++	 * (or prev-past for P/I) ref; on P/I second field, sw14 = first field (dst).
++	 */
 +	if (ctrl->picture_structure || first_field)
 +		regs.sw13_dec_out_base = (u32)dst_dma;
 +	else
 +		regs.sw13_dec_out_base = (u32)(dst_dma + ALIGN(ctrl->width, 16));
 +
-+	if (!first_field && !ctrl->picture_structure &&
-+	    ctrl->pic_coding_type != V4L2_AVS_PLUS_PIC_TYPE_B) {
++	if (ctrl->pic_coding_type == V4L2_AVS_PLUS_PIC_TYPE_B) {
++		dma_addr_t b_past = ctrl->has_ref1 ? ref1_dma : dst_dma;
++		dma_addr_t b_fut = ctrl->has_ref0 ? ref0_dma : b_past;
++
++		regs.sw14_refer0_base = (u32)b_past;
++		regs.sw15_refer1_base = (u32)b_past;
++		regs.sw16_refer2_base = (u32)b_fut;
++		regs.sw17_refer3_base = (u32)b_fut;
++	} else if (!first_field && !ctrl->picture_structure) {
 +		regs.sw14_refer0_base = (u32)dst_dma;
 +		regs.sw15_refer1_base = (u32)ref0_dma;
 +		regs.sw16_refer2_base = (u32)ref0_dma;
@@ -938,27 +952,59 @@ existing VDPU2 formats, including 1080i two-field interlaced decoding.
 +
 +	writel(0, base + 0x04);
 +
-+	if (avsd_expect_second_field && (status & AVSD_SW01_DEC_RDY_INT)) {
-+		u32 end_dma = readl(base + 12 * 4);
-+		u32 off = (end_dma > (u32)avsd_saved_src_dma) ?
-+			  (end_dma - (u32)avsd_saved_src_dma) : 0;
++	if (avsd_expect_second_field &&
++	    (status & AVSD_SW01_DEC_RDY_INT) &&
++	    !(status & AVSD_SW01_DEC_ERROR_INT)) {
++		struct v4l2_ctrl_avs_plus_frame ctrl2 = avsd_saved_ctrl;
 +		u32 found_off = 0;
 +
 +		avsd_expect_second_field = false;
-+		if (avsd_saved_src_vaddr && off < avsd_saved_stream_len) {
-+			u32 search = (off >= 8) ? (off - 8) : 0;
-+			while (search + 3 < avsd_saved_stream_len) {
-+				if (avsd_saved_src_vaddr[search] == 0x00 &&
-+				    avsd_saved_src_vaddr[search + 1] == 0x00 &&
-+				    avsd_saved_src_vaddr[search + 2] == 0x01) {
-+					found_off = search;
-+					break;
++
++		if (avsd_saved_ctrl.has_field2) {
++			ctrl2.pic_coding_type = avsd_saved_ctrl.field2_pic_coding_type;
++			ctrl2.fixed_picture_qp = avsd_saved_ctrl.field2_fixed_picture_qp;
++			ctrl2.picture_qp = avsd_saved_ctrl.field2_picture_qp;
++			ctrl2.picture_reference_flag = avsd_saved_ctrl.field2_picture_reference_flag;
++			ctrl2.no_forward_reference_flag = avsd_saved_ctrl.field2_no_forward_reference_flag;
++			ctrl2.pb_field_enhanced_flag = avsd_saved_ctrl.field2_pb_field_enhanced_flag;
++			ctrl2.skip_mode_flag = avsd_saved_ctrl.field2_skip_mode_flag;
++			ctrl2.loop_filter_disable = avsd_saved_ctrl.field2_loop_filter_disable;
++			ctrl2.alpha_c_offset = avsd_saved_ctrl.field2_alpha_c_offset;
++			ctrl2.beta_offset = avsd_saved_ctrl.field2_beta_offset;
++			ctrl2.aec_enable = avsd_saved_ctrl.field2_aec_enable;
++			ctrl2.weighting_quant_flag = avsd_saved_ctrl.field2_weighting_quant_flag;
++			ctrl2.weighting_quant_model = avsd_saved_ctrl.field2_weighting_quant_model;
++			ctrl2.chroma_quant_param_delta_cb = avsd_saved_ctrl.field2_chroma_quant_param_delta_cb;
++			ctrl2.chroma_quant_param_delta_cr = avsd_saved_ctrl.field2_chroma_quant_param_delta_cr;
++			memcpy(ctrl2.weighting_quant_param,
++			       avsd_saved_ctrl.field2_weighting_quant_param,
++			       sizeof(ctrl2.weighting_quant_param));
++		}
++
++		if (avsd_saved_ctrl.field2_slice_offset > 0 &&
++		    avsd_saved_ctrl.field2_slice_offset < avsd_saved_stream_len) {
++			found_off = avsd_saved_ctrl.field2_slice_offset;
++		} else if (avsd_saved_src_vaddr) {
++			u32 end_dma = readl(base + 12 * 4);
++			u32 off = (end_dma > (u32)avsd_saved_src_dma) ?
++				  (end_dma - (u32)avsd_saved_src_dma) : 0;
++			if (off < avsd_saved_stream_len) {
++				u32 search = (off >= 8) ? (off - 8) : 0;
++				while (search + 3 < avsd_saved_stream_len) {
++					if (avsd_saved_src_vaddr[search] == 0x00 &&
++					    avsd_saved_src_vaddr[search + 1] == 0x00 &&
++					    avsd_saved_src_vaddr[search + 2] == 0x01 &&
++					    avsd_saved_src_vaddr[search + 3] <= 0xaf) {
++						found_off = search;
++						break;
++					}
++					search++;
 +				}
-+				search++;
 +			}
 +		}
++
 +		if (found_off > 0 && found_off < avsd_saved_stream_len) {
-+			avsd_program_and_kick(base, &avsd_saved_ctrl,
++			avsd_program_and_kick(base, &ctrl2,
 +					      avsd_saved_src_dma, found_off,
 +					      avsd_saved_stream_len,
 +					      avsd_saved_dst_dma,
@@ -970,7 +1016,8 @@ existing VDPU2 formats, including 1080i two-field interlaced decoding.
 +	}
 +
 +	avsd_expect_second_field = false;
-+	hantro_irq_done(vpu, (status & AVSD_SW01_DEC_RDY_INT) ?
++	hantro_irq_done(vpu, ((status & AVSD_SW01_DEC_RDY_INT) &&
++			      !(status & AVSD_SW01_DEC_ERROR_INT)) ?
 +			VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
 +	return IRQ_HANDLED;
 +}

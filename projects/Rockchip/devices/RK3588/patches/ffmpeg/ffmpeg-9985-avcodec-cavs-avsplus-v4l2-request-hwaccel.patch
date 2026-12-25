@@ -42,6 +42,17 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +extern const FFCodec ff_avsplus_decoder;
  extern const FFCodec ff_av1_cuvid_decoder;
  extern const FFCodec ff_av1_d3d12va_encoder;
+--- a/libavcodec/codec_desc.c
++++ b/libavcodec/codec_desc.c
+@@ -659,7 +659,7 @@
+         .type      = AVMEDIA_TYPE_VIDEO,
+         .name      = "cavs",
+         .long_name = NULL_IF_CONFIG_SMALL("Chinese AVS (Audio Video Standard) (AVS1-P2, JiZhun profile)"),
+-        .props     = AV_CODEC_PROP_LOSSY | AV_CODEC_PROP_REORDER,
++        .props     = AV_CODEC_PROP_LOSSY | AV_CODEC_PROP_REORDER | AV_CODEC_PROP_FIELDS,
+     },
+     {
+         .id        = AV_CODEC_ID_JPEG2000,
 --- a/libavcodec/hwaccels.h
 +++ b/libavcodec/hwaccels.h
 @@ -27,5 +27,6 @@
@@ -53,7 +64,7 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
  extern const struct FFHWAccel ff_av1_vdpau_hwaccel;
 --- /dev/null
 +++ b/libavcodec/avsplusdec.h
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,115 @@
 +/*
 + * AVS1-P2 / AVS+ (AVS1-P16 / IEEE 1857.2) hardware-accelerated decoder
 + *
@@ -138,7 +149,12 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +
 +    AVSPlusSeqHeader seq;
 +    AVSPlusPicHeader ph;
++    AVSPlusPicHeader ph2;
++    int              has_ph2;
++    uint32_t         field2_slice_offset;
 +    int              got_seq;
++    int              got_keyframe;
++    int              warned_single_field;
 +    int              configured;
 +    int              configured_width;
 +    int              configured_height;
@@ -166,7 +182,7 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +#endif /* AVCODEC_AVSPLUSDEC_H */
 --- /dev/null
 +++ b/libavcodec/avsplusdec.c
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,765 @@
 +/*
 + * AVS1-P2 / AVS+ (AVS1-P16 / IEEE 1857.2) hardware-accelerated decoder
 + *
@@ -224,19 +240,21 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +
 +static int avsp_br_refill(AVSPBitReader *br)
 +{
++    uint8_t raw_byte;
++
 +    if (br->bytes_left < 1) {
 +        br->error = 1;
 +        return -1;
 +    }
-+    if (*br->data == 0x02 && (br->prev_two_bytes & 0xffff) == 0) {
++    raw_byte = *br->data++;
++    if (raw_byte == 0x02 && (br->prev_two_bytes & 0xffff) == 0) {
 +        br->curr_byte = 0;
 +        br->bits_left = 6;
-+        br->data++;
 +    } else {
-+        br->curr_byte = *br->data++;
++        br->curr_byte = raw_byte;
 +        br->bits_left = 8;
 +    }
-+    br->prev_two_bytes = ((br->prev_two_bytes << 8) | br->curr_byte) & 0xffff;
++    br->prev_two_bytes = ((br->prev_two_bytes << 8) | raw_byte) & 0xffff;
 +    br->bytes_left--;
 +    return 0;
 +}
@@ -302,6 +320,18 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    return (c & 1) ? (int32_t)((c + 1) >> 1) : -(int32_t)(c >> 1);
 +}
 +
++static const AVRational avsp_frame_rate_tab[16] = {
++    {     0,    0 },
++    { 24000, 1001 },
++    {    24,    1 },
++    {    25,    1 },
++    { 30000, 1001 },
++    {    30,    1 },
++    {    50,    1 },
++    { 60000, 1001 },
++    {    60,    1 },
++};
++
 +static int parse_sequence_header(AVSPlusDecContext *s, const uint8_t *buf, int size)
 +{
 +    AVSPBitReader br;
@@ -345,6 +375,8 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +
 +    s->seq = vsh;
 +    s->got_seq = 1;
++    if (vsh.frame_rate_code >= 1 && vsh.frame_rate_code <= 8)
++        s->avctx->framerate = avsp_frame_rate_tab[vsh.frame_rate_code];
 +    return 0;
 +}
 +
@@ -418,7 +450,8 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +}
 +
 +static int parse_picture_header(AVSPlusDecContext *s, uint8_t code,
-+                                const uint8_t *buf, int size)
++                                const uint8_t *buf, int size,
++                                AVSPlusPicHeader *out_ph)
 +{
 +    AVSPBitReader br;
 +    AVSPlusSeqHeader *vsh = &s->seq;
@@ -510,7 +543,7 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    if (ret < 0)
 +        return ret;
 +
-+    s->ph = ph;
++    *out_ph = ph;
 +    return 0;
 +}
 +
@@ -559,6 +592,12 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    avctx->sw_pix_fmt = AV_PIX_FMT_YUV420P;
 +    avctx->profile = s->seq.profile_id;
 +    avctx->level = s->seq.level_id;
++    if (s->seq.frame_rate_code >= 1 && s->seq.frame_rate_code <= 8)
++        avctx->framerate = avsp_frame_rate_tab[s->seq.frame_rate_code];
++    if (!s->seq.progressive_sequence && !s->ph.progressive_frame)
++        avctx->field_order = s->ph.top_field_first ? AV_FIELD_TT : AV_FIELD_BB;
++    else
++        avctx->field_order = AV_FIELD_PROGRESSIVE;
 +
 +    if (s->got_color_desc) {
 +        avctx->color_primaries = s->color_primaries;
@@ -600,9 +639,13 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    const uint8_t *end = pkt->data + pkt->size;
 +    const uint8_t *nal, *next;
 +    const uint8_t *first_slice = NULL;
++    const uint8_t *field2_slice = NULL;
++    int prev_slice_code = -1;
 +    int has_pic = 0, ret = 0;
 +
 +    *got_frame = 0;
++    s->has_ph2 = 0;
++    s->field2_slice_offset = 0;
 +
 +    nal = find_start_code(p, end);
 +    while (nal < end) {
@@ -616,18 +659,57 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +        } else if (code == AVSP_EXT_START_CODE) {
 +            parse_extension_header(s, nal + 4, (int)(next - (nal + 4)));
 +        } else if (code == AVSP_I_PIC_START_CODE || code == AVSP_PB_PIC_START_CODE) {
-+            ret = parse_picture_header(s, code, nal + 4, (int)(next - (nal + 4)));
-+            if (ret < 0)
-+                return ret;
-+            has_pic = 1;
-+        } else if (code <= AVSP_SLICE_MAX_CODE && !first_slice) {
-+            first_slice = nal;
++            if (!has_pic) {
++                ret = parse_picture_header(s, code, nal + 4, (int)(next - (nal + 4)), &s->ph);
++                if (ret < 0)
++                    return ret;
++                has_pic = 1;
++            } else if (!s->has_ph2) {
++                ret = parse_picture_header(s, code, nal + 4, (int)(next - (nal + 4)), &s->ph2);
++                if (ret < 0)
++                    return ret;
++                s->has_ph2 = 1;
++            }
++        } else if (code <= AVSP_SLICE_MAX_CODE) {
++            if (!first_slice) {
++                first_slice = nal;
++            } else if (!field2_slice && !s->ph.picture_structure) {
++                if (s->has_ph2) {
++                    field2_slice = nal;
++                } else if (s->got_seq) {
++                    uint32_t field_mb_h = (s->seq.height + 31) >> 5;
++                    if (code >= field_mb_h ||
++                        (prev_slice_code >= 0 && code < prev_slice_code))
++                        field2_slice = nal;
++                }
++            }
++            prev_slice_code = code;
 +        }
 +        nal = next;
 +    }
 +
 +    if (!s->got_seq || !has_pic || !first_slice)
 +        return 0;
++
++    if (field2_slice) {
++        s->field2_slice_offset = (uint32_t)(field2_slice - first_slice);
++    } else if (!s->ph.picture_structure && !s->warned_single_field) {
++        av_log(avctx, AV_LOG_WARNING,
++               "AVS+ field picture without second field slice offset (pkt=%d bytes, ph2=%d)\n",
++               pkt->size, s->has_ph2);
++        s->warned_single_field = 1;
++    }
++
++    if (s->ph.pic_coding_type == AVSP_PIC_I) {
++        s->got_keyframe = 1;
++    } else if (!s->got_keyframe) {
++        return 0;
++    } else if (s->ph.pic_coding_type == AVSP_PIC_P && !s->ref0) {
++        return 0;
++    } else if (s->ph.pic_coding_type == AVSP_PIC_B &&
++               (!s->ref0 || (!s->ref1 && !s->seq.low_delay))) {
++        return 0;
++    }
 +
 +    ret = avsp_configure(avctx);
 +    if (ret < 0)
@@ -709,16 +791,21 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    }
 +
 +    /* Reorder output: B-frames output immediately; anchor frames delay by 1 anchor unless low_delay */
-+    if (s->seq.low_delay || frm->pic_coding_type == AVSP_PIC_B) {
++    if (frm->pic_coding_type == AVSP_PIC_B) {
 +        ret = av_frame_ref(out_frame, frm->f);
 +        if (ret < 0)
 +            return ret;
 +        frm->is_output = 1;
 +        *got_frame = 1;
-+        if (frm->pic_coding_type == AVSP_PIC_B)
-+            avsp_frame_unref(frm);
++        avsp_frame_unref(frm);
 +    } else {
-+        if (s->ref0 && !s->ref0->is_output) {
++        if (s->seq.low_delay) {
++            ret = av_frame_ref(out_frame, frm->f);
++            if (ret < 0)
++                return ret;
++            frm->is_output = 1;
++            *got_frame = 1;
++        } else if (s->ref0 && !s->ref0->is_output) {
 +            ret = av_frame_ref(out_frame, s->ref0->f);
 +            if (ret < 0)
 +                return ret;
@@ -781,8 +868,11 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    s->ref0 = NULL;
 +    s->ref1 = NULL;
 +    s->first_field = 1;
-+    s->prev_pic_structure = 1;
++    s->prev_pic_structure = 0;
 +    s->future2prev_past_dist = 2;
++    s->got_keyframe = 0;
++    s->has_ph2 = 0;
++    s->field2_slice_offset = 0;
 +    s->draining = 0;
 +}
 +
@@ -793,7 +883,7 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +
 +    s->avctx = avctx;
 +    s->first_field = 1;
-+    s->prev_pic_structure = 1;
++    s->prev_pic_structure = 0;
 +    s->future2prev_past_dist = 2;
 +
 +    s->pkt = av_packet_alloc();
@@ -860,7 +950,7 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +};
 --- /dev/null
 +++ b/libavcodec/v4l2_request_avsplus.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,239 @@
 +/*
 + * V4L2 Request API AVS1-P2 / AVS+ stateless hardware decoder
 + *
@@ -931,6 +1021,27 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    __u8  has_ref0;
 +    __u8  has_ref1;
 +    __u32 reserved2;
++
++    __u8  has_field2;
++    __u8  field2_pic_coding_type;
++    __u8  field2_fixed_picture_qp;
++    __u8  field2_picture_qp;
++    __u8  field2_picture_reference_flag;
++    __u8  field2_no_forward_reference_flag;
++    __u8  field2_pb_field_enhanced_flag;
++    __u8  field2_skip_mode_flag;
++    __u8  field2_loop_filter_disable;
++    __s8  field2_alpha_c_offset;
++    __s8  field2_beta_offset;
++    __u8  field2_aec_enable;
++    __u8  field2_weighting_quant_flag;
++    __u8  field2_weighting_quant_model;
++    __s8  field2_chroma_quant_param_delta_cb;
++    __s8  field2_chroma_quant_param_delta_cr;
++    __u8  field2_weighting_quant_param[6];
++    __u8  reserved3[2];
++    __u32 field2_slice_offset;
++    __u32 reserved4;
 +};
 +#endif
 +
@@ -977,7 +1088,7 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +    dst->picture_reference_flag = ph->picture_reference_flag;
 +    dst->picture_distance       = ph->picture_distance;
 +    dst->prev_pic_structure     = s->prev_pic_structure;
-+    dst->prev_anc_is_intra      = s->ref0 ? s->ref0->is_intra : 1;
++    dst->prev_anc_is_intra      = s->ref0 ? s->ref0->is_intra : 0;
 +
 +    dst->aec_enable                  = ph->aec_enable;
 +    dst->no_forward_reference_flag   = ph->no_forward_reference_flag;
@@ -998,6 +1109,29 @@ RK3588 AVSD-Plus. ff_cavs_decoder remains available for software fallback.
 +        dst->has_ref1       = 1;
 +        dst->ref1_distance  = s->ref1->picture_distance;
 +        dst->ref1_timestamp = ff_v4l2_request_get_capture_timestamp(s->ref1->f);
++    }
++
++    dst->field2_slice_offset = s->field2_slice_offset;
++    if (s->has_ph2) {
++        const AVSPlusPicHeader *ph2 = &s->ph2;
++
++        dst->has_field2                         = 1;
++        dst->field2_pic_coding_type             = ph2->pic_coding_type;
++        dst->field2_fixed_picture_qp            = ph2->fixed_picture_qp;
++        dst->field2_picture_qp                  = ph2->picture_qp;
++        dst->field2_picture_reference_flag      = ph2->picture_reference_flag;
++        dst->field2_no_forward_reference_flag   = ph2->no_forward_reference_flag;
++        dst->field2_pb_field_enhanced_flag      = ph2->pb_field_enhanced_flag;
++        dst->field2_skip_mode_flag              = ph2->skip_mode_flag;
++        dst->field2_loop_filter_disable         = ph2->loop_filter_disable;
++        dst->field2_alpha_c_offset              = ph2->alpha_c_offset;
++        dst->field2_beta_offset                 = ph2->beta_offset;
++        dst->field2_aec_enable                  = ph2->aec_enable;
++        dst->field2_weighting_quant_flag        = ph2->weighting_quant_flag;
++        dst->field2_weighting_quant_model       = ph2->weighting_quant_model;
++        dst->field2_chroma_quant_param_delta_cb = ph2->chroma_quant_param_delta_cb;
++        dst->field2_chroma_quant_param_delta_cr = ph2->chroma_quant_param_delta_cr;
++        memcpy(dst->field2_weighting_quant_param, ph2->weighting_quant_param, 6);
 +    }
 +
 +    return 0;
