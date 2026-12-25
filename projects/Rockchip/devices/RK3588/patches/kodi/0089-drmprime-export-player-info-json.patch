@@ -1,21 +1,16 @@
 From: RK3588-LibreELEC <momokind2002@gmail.com>
 Subject: [PATCH] VideoPlayer: DRM PRIME: export live player info to /run/kodi-player-info.json
 
-Export the DRM PRIME renderer's DescribePicture / CDVTunnelDRMPRIME
+Export the DRM PRIME renderer DescribePicture / CDVTunnelDRMPRIME
 telemetry (Dolby Vision profile, FEL/MEL layers, CM v2.9/v4.0, GPU
 frame time, output signal/link, and dropped/skipped frame counts)
 atomically to /run/kodi-player-info.json (tmpfs) once per second during
 playback even when the PlayerProcessInfo OSD dialog is closed, and
 remove the file when the renderer is destroyed.
 
-This allows external/web monitoring addons (such as service.rk3588.hud)
-to read authoritative real-time playback details without opening the
-on-screen OSD.
-
-diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
-@@ -39,10 +39,53 @@
+@@ -39,14 +39,58 @@
  
  #include <algorithm>
  #include <chrono>
@@ -74,8 +69,7 @@ diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.
  #if defined(HAVE_PIDV)
    SetGuiCapture(false);
    m_dolbyVision.reset();
-@@ -856,8 +899,9 @@ void CRendererDRMPRIME::UpdatePlayerInfo(CVideoBufferDRMPRIME* buffer)
- {
+@@ -857,7 +901,8 @@
    using namespace std::chrono_literals;
    CDataCacheCore& dataCache = CServiceBroker::GetDataCacheCore();
    const auto now = std::chrono::steady_clock::now();
@@ -85,7 +79,7 @@ diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.
      return;
    m_playerInfoTime = now;
  
-@@ -887,6 +931,7 @@ void CRendererDRMPRIME::UpdatePlayerInfo(CVideoBufferDRMPRIME* buffer)
+@@ -887,6 +932,7 @@
    }
  #endif
  
