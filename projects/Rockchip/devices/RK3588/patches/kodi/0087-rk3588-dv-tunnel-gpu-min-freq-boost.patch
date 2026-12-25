@@ -1,0 +1,160 @@
+From: momokind <momokind2002@gmail.com>
+Subject: [PATCH] RK3588: raise Mali-G610 GPU min_freq to 600 MHz during Dolby Vision tunnel playback
+
+On RK3588 (Mali-G610 MC4 with Panthor devfreq simple_ondemand), 24/25/30 fps
+4K Dolby Vision tunnel rendering leaves 25-30 ms idle gaps between frames,
+causing simple_ondemand (50 ms polling) to repeatedly drop the GPU to its
+300 MHz floor (~10 transitions/s). Frames that arrive while the GPU is at
+300 MHz miss the 50/60 Hz vblank (~20% missed flips on 4K25@50Hz), producing
+rhythmic micro-stutter.
+
+Raise /sys/class/devfreq/fb000000.gpu/min_freq to 600 MHz via a refcounted
+RAII guard for the lifetime of CDVTunnelDRMPRIME, restoring the original
+min_freq when Dolby Vision playback ends and leaving higher user-configured
+floors untouched.
+
+---
+ .../HwDecRender/DVTunnelDRMPRIME.cpp          | 86 +++++++++++++++++--
+ .../HwDecRender/DVTunnelDRMPRIME.h            |  1 +
+ 2 files changed, 80 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.cpp
+index 1111111..2222222 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.cpp
+@@ -22,7 +22,9 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdint>
+ #include <deque>
++#include <fstream>
+ #include <iterator>
+ #include <mutex>
+ #include <vector>
+@@ -47,6 +49,84 @@ namespace
+ constexpr int OUTPUTS = 4;
+ // one the renders read, one being drawn, one spare
+ constexpr int OVERLAYS = 3;
++constexpr const char* GPU_MIN_FREQ_PATH = "/sys/class/devfreq/fb000000.gpu/min_freq";
++constexpr uint64_t GPU_DV_MIN_FREQ_HZ = 600000000ULL;
++
++struct GpuBoostState
++{
++  std::mutex mutex;
++  unsigned int refCount = 0;
++  bool boosted = false;
++  uint64_t savedMinFreq = 0;
++};
++
++GpuBoostState& GetGpuBoostState()
++{
++  static GpuBoostState state;
++  return state;
++}
++
++bool ReadSysfsUint64(const char* path, uint64_t& value)
++{
++  std::ifstream in(path);
++  if (!in.is_open())
++    return false;
++  uint64_t v = 0;
++  if (!(in >> v))
++    return false;
++  value = v;
++  return true;
++}
++
++bool WriteSysfsUint64(const char* path, uint64_t value)
++{
++  std::ofstream out(path);
++  if (!out.is_open())
++    return false;
++  out << value << '\n';
++  out.flush();
++  return out.good();
++}
++
++bool AcquireGpuMinFreqBoost()
++{
++  auto& st = GetGpuBoostState();
++  std::lock_guard<std::mutex> lock(st.mutex);
++  if (st.refCount == 0)
++  {
++    uint64_t curMin = 0;
++    if (ReadSysfsUint64(GPU_MIN_FREQ_PATH, curMin) && curMin < GPU_DV_MIN_FREQ_HZ &&
++        WriteSysfsUint64(GPU_MIN_FREQ_PATH, GPU_DV_MIN_FREQ_HZ))
++    {
++      st.savedMinFreq = curMin;
++      st.boosted = true;
++      CLog::Log(LOGINFO,
++                "CDVTunnelDRMPRIME: raised GPU min_freq from {} MHz to {} MHz for Dolby Vision playback",
++                curMin / 1000000ULL, GPU_DV_MIN_FREQ_HZ / 1000000ULL);
++    }
++  }
++  ++st.refCount;
++  return true;
++}
++
++void ReleaseGpuMinFreqBoost()
++{
++  auto& st = GetGpuBoostState();
++  std::lock_guard<std::mutex> lock(st.mutex);
++  if (st.refCount == 0)
++    return;
++  --st.refCount;
++  if (st.refCount == 0 && st.boosted)
++  {
++    if (WriteSysfsUint64(GPU_MIN_FREQ_PATH, st.savedMinFreq))
++    {
++      CLog::Log(LOGINFO, "CDVTunnelDRMPRIME: restored GPU min_freq to {} MHz",
++                st.savedMinFreq / 1000000ULL);
++    }
++    st.boosted = false;
++    st.savedMinFreq = 0;
++  }
++}
+ 
+ const char* UpscaleName(pi_el_upscale upscale)
+ {
+@@ -351,19 +420,22 @@ std::unique_ptr<CDVTunnelDRMPRIME> CDVTunnelDRMPRIME::Create(const VideoPicture&
+                 : "",
+             pi_engine_describe(tunnel->m_engine));
+ 
++  tunnel->m_gpuBoostActive = AcquireGpuMinFreqBoost();
+   return tunnel;
+ }
+ 
+ CDVTunnelDRMPRIME::~CDVTunnelDRMPRIME()
+ {
+-  if (!m_engine)
+-    return;
+-
+-  pi_stream_close(m_engine);
+-  if (m_pool)
+-    m_pool->ReleaseImports(m_engine);
+-  ReleaseOverlays();
+-  pi_engine_destroy(m_engine);
++  if (m_engine)
++  {
++    pi_stream_close(m_engine);
++    if (m_pool)
++      m_pool->ReleaseImports(m_engine);
++    ReleaseOverlays();
++    pi_engine_destroy(m_engine);
++  }
++  if (m_gpuBoostActive)
++    ReleaseGpuMinFreqBoost();
+ }
+ 
+ bool CDVTunnelDRMPRIME::AllocateOverlays(unsigned int width, unsigned int height)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.h
+index 1111111..2222222 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DVTunnelDRMPRIME.h
+@@ -170,4 +170,5 @@ private:
+   bool m_overlayChanged = false;
+   //! reads DrawTexture's texture
+   unsigned int m_readFramebuffer = 0;
++  bool m_gpuBoostActive = false;
+ };
