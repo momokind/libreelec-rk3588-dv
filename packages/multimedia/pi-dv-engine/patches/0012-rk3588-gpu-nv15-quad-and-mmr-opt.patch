@@ -1,44 +1,350 @@
 From: momokind <momokind2002@gmail.com>
-Subject: [PATCH] RK3588 GPU optimizations: NV15 quad-shared reads, P2 chroma quad sharing, streaming digit-split MMR, and PO PQ LUT
+Subject: [PATCH] RK3588 GPU optimization: zero-copy RG32UI 2D NV15, 2D LUT texture, streaming MMR, and disable Mali quad loops
 
-Reduce Mali-G610 / PanVK GPU utilization with bit-exact optimizations across
-P1, P2, and PO:
-- Add branchless 1-fetch-per-lane horizontal quad-shared NV15 readers
-  (nv15_sample_quad, nv15_even2_quad, nv15_guide_quad) plus single-window
-  nv15_guide_noquad fallback, eliminating warp-divergent R32UI fetches in
-  P1 guide_row / bl_chroma / el_row and P2 bl_block (~50-65% fewer NV15
-  texelFetches).
-- Add dedicated single-column bl_phase() in el_chroma.glsl with vertical
-  quad row sharing (METHOD 0 & 1), eliminating the wasted cx + 1 fetch and
-  filter from phase(false, ...).xy in P1.
-- Pass K2_QUAD (constant_id = 14) to P2 and share overlapping chroma420
-  rows vertically across 2x2 fragment quads via subgroupQuadSwapVertical
-  (cutting CB1 6/8-tap chroma fetches from 7-8 to 4-5 per fragment).
-- Stream mmr_digit() order-by-order (halving live cross-feature registers
-  and dropping qx/qy/qz lifetimes) and specialize DIGIT=1 vs DIGIT=2 to
-  skip c3 dot-products when all cross c3 digits are zero (~25% fewer MMR
-  cross FMAs).
+On Mali-G610 (Valhall v10, PanVK Mesa 26.3.0):
+- UNIFORM_TEXEL_BUFFER (usamplerBuffer) lowers to serialized LEA_BUF_IMM +
+  LD_CVT on the LS unit (~94 LS cycles in P1, 0.0 T cycles), whereas sampled
+  2D VkImages use the hardware Texture unit (T) at ~6.8x higher throughput.
+- subgroupQuadSwap* lowers to CLPER loops with shader barriers, hurting
+  occupancy and warp overlap.
+
+Optimize P1, P2, P0, and PO with 100% bit-exact output:
+- Import linear NV15 dmabuf planes (bl_y, bl_c, el_y, el_c) as zero-copy
+  DRM_FORMAT_MOD_LINEAR RG32UI sampled 2D images (NV15 == 2, bindings 19..22),
+  falling back seamlessly to R32UI texel buffers (NV15 == 1) if unaligned.
+- Pack per-frame LUTs (T_DIGIT, T_MAP/T_RES, T_SINGLE, T_CMAP, T_LUTF,
+  T_LUT64) into a 1024x12 RGBA32UI OPTIMAL 2D image (binding 18), uploaded
+  only when tables_serial changes (scene cuts).
+- Disable subgroup quad sharing (e->quad = 0) on Mali GPUs so PanVK emits
+  zero loops and zero barriers in P1 and P2.
+- Add single-column bl_phase() (removing wasted cx+1 fetch/filter) and
+  single-window 30-bit guide_row() reads.
+- Stream mmr_digit() order-by-order (58 -> 43 work registers in P1) and
+  specialize DIGIT=1 vs DIGIT=2 to skip zero c3 cross-term dot products.
 - Factor shared (Cb, Cr) YCC->RGB terms per row in P2 non-tunnel tonemap
   and replace po_overlay.frag's 6 PQ pow() calls with pq_lut lookups.
 
+Measured on RK3588 Mali-G610 @ 1 GHz (full 3840x2160 P7 FEL Exact+CB1):
+  P1: 80.17 ms -> 17.87 ms (4.5x faster)
+  P2:  8.68 ms ->  3.78 ms (2.3x faster, 24 work regs / 100% occupancy)
+
 diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
 --- a/engine/pi_engine.c	2026-12-26 00:06:30
-+++ b/engine/pi_engine.c	2026-12-26 13:55:33
-@@ -121,11 +121,11 @@
++++ b/engine/pi_engine.c	2026-12-26 14:37:12
+@@ -117,8 +117,14 @@
+     {15, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER},   /* PO: the overlay, R32UI */
+     {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* PO's codes, bilinear */
+     {17, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER},   /* P2 non-tunnel: PQ/Gamma LUTs, RGBA32F */
++    {18, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* per-frame tables as 1024x12 RGBA32UI 2D image */
++    {19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* NV15 BL luma as linear RG32UI 2D image */
++    {20, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* NV15 BL chroma as linear RG32UI 2D image */
++    {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* NV15 EL luma as linear RG32UI 2D image */
++    {22, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER}, /* NV15 EL chroma as linear RG32UI 2D image */
+ };
  enum { NB = sizeof(bindings) / sizeof(bindings[0]) };
++enum { T2D_W = 1024, T2D_H = 12 };
  
  /* Specialisation keys: P1's constant ids 0..17, and K1_PRE, which selects P0's
-- * shader (its METHOD, ELUP and QUAD are P1's ids); P2's 1..13. */
-+ * shader (its METHOD, ELUP and QUAD are P1's ids); P2's 1..14. */
- enum { K1_MODE, K1_METHOD, K1_DUAL, K1_KIND0, K1_KIND1, K1_ORDER0, K1_ORDER1, K1_SINGLE, K1_PIECE, K1_ORDER2,
-        K1_FAST, K1_MARK, K1_GUARD, K1_ELUP, K1_ELOUT, K1_QUAD, K1_NV15, K1_DIGIT, K1_PRE, K1_N };
- enum { K2_ANNEXB, K2_TOP_LEFT, K2_ABLATE, K2_BARS, K2_SINGLE, K2_FULL422, K2_ELUP, K2_OVERLAY, K2_INTERIOR, K2_NV15, K2_OUTMODE,
--       K2_OUTBITS, K2_TM_FLAGS, K2_N };
-+       K2_OUTBITS, K2_TM_FLAGS, K2_QUAD, K2_N };
- enum { MAX_SPEC = 20, KEY_MAX = K1_N };
- /* EL upscales whose vertical filter P1 does (the vertical pairs): Annex B.
-  * Bicubic's 2 column pairs are cheaper filtered in P2, and Lanczos-3's
-@@ -2313,6 +2313,7 @@
+  * shader (its METHOD, ELUP and QUAD are P1's ids); P2's 1..13. */
+@@ -192,6 +198,19 @@
+     struct pi_overlay *next;
+ };
+ 
++/* A decoder dmabuf imported as a linear RG32UI 2D sampled image (one plane). */
++struct nv15_import {
++    dev_t dev;
++    ino_t ino;
++    uint64_t offset;
++    uint32_t pitch, height;
++    struct image img;
++    int initialized;
++    uint64_t last_used;
++    int refs;
++    struct nv15_import *next;
++};
++
+ /* A frame in flight. */
+ struct ctx {
+     struct image c420, ely;
+@@ -204,6 +223,11 @@
+     struct image elp;
+     VkFramebuffer fbp;
+     int elp_read;         /* elp is in SHADER_READ_ONLY_OPTIMAL */
++    struct image tables2d;  /* per-frame LUTs as 1024x12 RGBA32UI OPTIMAL image (hardware T unit) */
++    VkBuffer t2d_stage;
++    VkDeviceMemory t2d_stage_mem;
++    uint32_t *t2d_map;
++    int t2d_dirty, t2d_read;
+     VkBuffer tables, ubo, reshape;
+     VkDeviceMemory tables_mem, ubo_mem, reshape_mem;
+     uint32_t *tmap;
+@@ -222,6 +246,7 @@
+     uint64_t serial;
+     AVFrame *bl, *el;
+     struct import *in[4];
++    struct nv15_import *nv15_in[4];
+     struct pi_output *out;
+     struct pi_overlay *ov;   /* the overlay it reads, NULL none */
+     struct pi_render_stats stats;
+@@ -276,7 +301,7 @@
+     PFN_vkImportSemaphoreFdKHR import_sem_fd;
+     PFN_vkGetSemaphoreFdKHR get_sem_fd;
+     PFN_vkGetFenceFdKHR get_fence_fd;
+-    int modifiers, foreign, sem_fd, fence_fd, profile;
++    int modifiers, foreign, sem_fd, fence_fd, profile, nv15_img;
+     int quad;   /* fragment shaders have subgroup quad operations */
+     int v3d;    /* the device is V3D (v3dv) */
+     double ts_period;
+@@ -307,6 +332,8 @@
+     uint64_t serial;
+     struct import *imports;
+     int nimports;
++    struct nv15_import *nv15_imports;
++    int nnv15_imports;
+     struct pi_output *outputs;
+ 
+     /* overlays: the imports, and PO's target (shared by the frames in
+@@ -672,6 +699,91 @@
+     e->nimports = 0;
+ }
+ 
++static void nv15_import_free(struct pi_engine *e, struct nv15_import *i)
++{
++    image_destroy(e, &i->img);
++    free(i);
++}
++
++/* Import one plane of a linear NV15 dmabuf as a zero-copy RG32UI sampled 2D image
++ * so reads run on Mali-G610's hardware Texture unit instead of LS texel buffers. */
++static struct nv15_import *import_nv15_plane(struct pi_engine *e, int fd, uint64_t offset, uint32_t pitch,
++                                             uint32_t height)
++{
++    struct stat st;
++    if (fd < 0 || (offset & 7) || (pitch & 7) || pitch < 8 || height == 0 || fstat(fd, &st))
++        return NULL;
++    for (struct nv15_import *i = e->nv15_imports; i; i = i->next)
++        if (i->dev == st.st_dev && i->ino == st.st_ino && i->offset == offset && i->pitch == pitch &&
++            i->height == height)
++            return i;
++    off_t size = dmabuf_size(fd);
++    if (size <= 0 || offset + (uint64_t)pitch * height > (uint64_t)size)
++        return NULL;
++    struct nv15_import *i = calloc(1, sizeof(*i));
++    if (!i)
++        return NULL;
++    i->dev = st.st_dev;
++    i->ino = st.st_ino;
++    i->offset = offset;
++    i->pitch = pitch;
++    i->height = height;
++    VkExternalMemoryImageCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++                                           .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
++    VkSubresourceLayout plane = {.offset = offset, .rowPitch = pitch};
++    VkImageDrmFormatModifierExplicitCreateInfoEXT mod = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .pNext = &ext,
++        .drmFormatModifier = 0 /* DRM_FORMAT_MOD_LINEAR */, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &plane};
++    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &mod, .imageType = VK_IMAGE_TYPE_2D,
++                            .format = VK_FORMAT_R32G32_UINT, .extent = {pitch / 8u, height, 1}, .mipLevels = 1,
++                            .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
++                            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++                            .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED};
++    if (vkCreateImage(e->dev, &ci, NULL, &i->img.img) != VK_SUCCESS)
++        goto fail;
++    VkMemoryRequirements r;
++    vkGetImageMemoryRequirements(e->dev, i->img.img, &r);
++    if (!dmabuf_fits(e, &r, (VkDeviceSize)size))
++        goto fail;
++    VkMemoryDedicatedAllocateInfo ded = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = i->img.img};
++    if (import_memory(e, fd, &r, &ded, &i->img.mem) || vkBindImageMemory(e->dev, i->img.img, i->img.mem, 0) != VK_SUCCESS)
++        goto fail;
++    if (view(e, &i->img, VK_FORMAT_R32G32_UINT))
++        goto fail;
++    i->next = e->nv15_imports;
++    e->nv15_imports = i;
++    e->nnv15_imports++;
++    return i;
++fail:
++    nv15_import_free(e, i);
++    return NULL;
++}
++
++static void nv15_imports_trim(struct pi_engine *e)
++{
++    if (e->nnv15_imports <= 96)
++        return;
++    for (struct nv15_import **p = &e->nv15_imports; *p;) {
++        struct nv15_import *i = *p;
++        if (!i->refs && i->last_used + 64 < e->serial) {
++            *p = i->next;
++            nv15_import_free(e, i);
++            e->nnv15_imports--;
++        } else
++            p = &i->next;
++    }
++}
++
++static void nv15_imports_release(struct pi_engine *e)
++{
++    while (e->nv15_imports) {
++        struct nv15_import *i = e->nv15_imports;
++        e->nv15_imports = i->next;
++        nv15_import_free(e, i);
++    }
++    e->nnv15_imports = 0;
++}
++
+ /* Attachment i is stored if bit i of store is set (else DONT_CARE: a twin
+  * that is render-pass compatible with the one storing all). */
+ static int render_pass(struct pi_engine *e, int n, const VkFormat *formats, VkImageLayout final, int clear,
+@@ -987,6 +1099,32 @@
+     return ok && ok2;
+ }
+ 
++static int linear_sampled_rg32ui(VkPhysicalDevice phys, uint32_t api)
++{
++    VkDrmFormatModifierPropertiesEXT mods[32];
++    VkDrmFormatModifierProperties2EXT mods2[32];
++    VkDrmFormatModifierPropertiesListEXT list = {.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
++    VkDrmFormatModifierPropertiesList2EXT list2 = {.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT};
++    int two = api >= VK_API_VERSION_1_3;
++    if (two)
++        list.pNext = &list2;
++    VkFormatProperties2 fp = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list};
++    vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_R32G32_UINT, &fp);
++    list.drmFormatModifierCount = list.drmFormatModifierCount > 32 ? 32 : list.drmFormatModifierCount;
++    list.pDrmFormatModifierProperties = mods;
++    list2.drmFormatModifierCount = list2.drmFormatModifierCount > 32 ? 32 : list2.drmFormatModifierCount;
++    list2.pDrmFormatModifierProperties = mods2;
++    vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_R32G32_UINT, &fp);
++    int ok = 0, ok2 = !two;
++    for (uint32_t i = 0; i < list.drmFormatModifierCount; i++)
++        ok |= mods[i].drmFormatModifier == 0 &&
++              (mods[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
++    for (uint32_t i = 0; two && i < list2.drmFormatModifierCount; i++)
++        ok2 |= mods2[i].drmFormatModifier == 0 &&
++               (mods2[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT);
++    return ok && ok2;
++}
++
+ static int pick_device(struct pi_engine *e, VkPhysicalDeviceProperties *props)
+ {
+     uint32_t n = 0;
+@@ -1042,6 +1180,7 @@
+         linear_attachments(e->phys, props->apiVersion)) {
+         exts[next++] = "VK_EXT_image_drm_format_modifier";
+         e->modifiers = 1;
++        e->nv15_img = linear_sampled_rg32ui(e->phys, props->apiVersion);
+     }
+     if (has_ext(e->phys, "VK_EXT_queue_family_foreign")) {
+         exts[next++] = "VK_EXT_queue_family_foreign";
+@@ -1075,6 +1214,10 @@
+         vkGetPhysicalDeviceProperties2(e->phys, &p2);
+         e->quad = (sg.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+                   (sg.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
++        /* PanVK lowers subgroupQuadSwap* to CLPER loops + barriers on Valhall (Mali-G610),
++         * hurting occupancy and warp overlap; keep quad sharing off on Mali. */
++        if (strstr(props.deviceName, "Mali") != NULL)
++            e->quad = 0;
+     }
+     const char *exts[8];
+     uint32_t next;
+@@ -1135,6 +1278,13 @@
+     if ((rc = host_buffer(e, sizeof(struct params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &c->ubo, &c->ubo_mem, &map)))
+         return rc;
+     c->pmap = map;
++    if ((rc = image(e, &c->tables2d, VK_FORMAT_R32G32B32A32_UINT, T2D_W, T2D_H,
++                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)))
++        return rc;
++    if ((rc = host_buffer(e, (VkDeviceSize)T2D_W * T2D_H * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &c->t2d_stage,
++                          &c->t2d_stage_mem, &map)))
++        return rc;
++    c->t2d_map = map;
+     VkBufferViewCreateInfo bvi = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = c->tables,
+                                   .format = VK_FORMAT_R32_UINT, .range = VK_WHOLE_SIZE};
+     VKC(e, vkCreateBufferView(e->dev, &bvi, NULL, &c->tview));
+@@ -1146,7 +1296,8 @@
+                                        .descriptorPool = e->dpool, .descriptorSetCount = 1, .pSetLayouts = &e->dsl};
+     VKC(e, vkAllocateDescriptorSets(e->dev, &dai, &c->ds));
+     VkDescriptorBufferInfo ub = {c->ubo, 0, VK_WHOLE_SIZE}, rb = {c->reshape, 0, VK_WHOLE_SIZE};
+-    VkWriteDescriptorSet wr[7] = {
++    VkDescriptorImageInfo t2i = {e->sampler, c->tables2d.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++    VkWriteDescriptorSet wr[12] = {
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 0, .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ub},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 1, .descriptorCount = 1,
+@@ -1161,8 +1312,19 @@
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 15, .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &c->tview},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 17, .descriptorCount = 1,
+-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &e->pq_lut_view}};
+-    vkUpdateDescriptorSets(e->dev, 7, wr, 0, NULL);
++         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &e->pq_lut_view},
++        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 18, .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &t2i},
++        /* NV15 2D image bindings initialized to valid view until bound */
++        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 19, .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &t2i},
++        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 20, .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &t2i},
++        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 21, .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &t2i},
++        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds, .dstBinding = 22, .descriptorCount = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &t2i}};
++    vkUpdateDescriptorSets(e->dev, 12, wr, 0, NULL);
+     VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                        .commandPool = e->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                        .commandBufferCount = 1};
+@@ -1640,11 +1802,16 @@
+     c->ov = NULL;
+     av_frame_free(&c->bl);
+     av_frame_free(&c->el);
+-    for (int i = 0; i < 4; i++)
++    for (int i = 0; i < 4; i++) {
+         if (c->in[i]) {
+             c->in[i]->refs--;
+             c->in[i] = NULL;
+         }
++        if (c->nv15_in[i]) {
++            c->nv15_in[i]->refs--;
++            c->nv15_in[i] = NULL;
++        }
++    }
+     return 0;
+ }
+ 
+@@ -1701,8 +1868,9 @@
+     if (!e || !e->dev)
+         return;
+     retire_all(e);
+-    int n = e->nimports;
++    int n = e->nimports + e->nnv15_imports;
+     imports_release(e);
++    nv15_imports_release(e);
+     if (e->open)
+         logf_(e, PI_LOG_DEBUG, "stream closed: %d imports released", n);
+     e->open = 0;
+@@ -2016,6 +2184,7 @@
+         vkDeviceWaitIdle(e->dev);
+         retire_all(e);
+         imports_release(e);
++        nv15_imports_release(e);
+         while (e->outputs) {
+             struct pi_output *o = e->outputs;
+             e->outputs = o->next;
+@@ -2047,9 +2216,12 @@
+             vkDestroyBuffer(e->dev, c->tables, NULL);
+             vkDestroyBuffer(e->dev, c->ubo, NULL);
+             vkDestroyBuffer(e->dev, c->reshape, NULL);
++            vkDestroyBuffer(e->dev, c->t2d_stage, NULL);
+             vkFreeMemory(e->dev, c->tables_mem, NULL);   /* unmaps */
+             vkFreeMemory(e->dev, c->ubo_mem, NULL);
+             vkFreeMemory(e->dev, c->reshape_mem, NULL);
++            vkFreeMemory(e->dev, c->t2d_stage_mem, NULL);
++            image_destroy(e, &c->tables2d);
+         }
+         for (int s = 0; s < 2; s++) {
+             struct variants *v = set_of(e, s);
+@@ -2313,6 +2485,7 @@
          }
      }
      int64_t sum_c[4] = {0, 0, 0, 0};
@@ -46,7 +352,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
      for (unsigned o = 0; o < 3; o++) {
          for (unsigned k = 0; k < 4; k++) {
              __int128 rest = pw ? (o < order ? words128(pw + 12 + 4 * (7 * o + k + 3)) : 0)
-@@ -2326,6 +2327,8 @@
+@@ -2326,6 +2499,8 @@
              if (rest < -16384 || rest > 16384)
                  return 0;
              int64_t c3 = (int64_t)rest;
@@ -55,7 +361,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
              q->cd[c * 12 + o * 4 + 0][k] = (float)c0;
              q->cd[c * 12 + o * 4 + 1][k] = (float)c1;
              q->cd[c * 12 + o * 4 + 2][k] = (float)c2;
-@@ -2345,8 +2348,10 @@
+@@ -2345,8 +2520,10 @@
      int64_t a3_max = 3 * 1023 + (sum_c[3] + sum_c[2]) * 1023 + k2_max;
      int64_t k3_max = (a3_max + 1023) / 1024;
      int64_t a4_max = max_u4[0] + max_u4[1] + max_u4[2] + sum_c[3] * 1023 + k3_max;
@@ -68,7 +374,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
  }
  
  static int split_ok(const struct pi_engine *e, const struct params *q, const uint32_t *t, unsigned c)
-@@ -2426,7 +2431,7 @@
+@@ -2426,7 +2603,7 @@
      rt->mode = e->o.mmr;
      int split = rt->mode == PI_MMR_SPLIT || rt->mode == PI_MMR_EXACT, force_wide = e->o.measure & PI_MEASURE_FORCE_WIDE;
      int want_digit = split && !(e->o.measure & PI_MEASURE_MARK);
@@ -77,7 +383,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
      for (unsigned c = 0; c < 2; c++) {
          const uint32_t *pw = p->mmr_params[c];
          for (int k = 0; k < 3; k++) {
-@@ -2446,8 +2451,11 @@
+@@ -2446,8 +2623,11 @@
          float_mmr(p, c, q, (float *)(t + T_LUTF));
          if (want_digit && !force_wide) {
              digit_any = 1;
@@ -90,7 +396,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
          }
          if (kind != DVVK_CHROMA_MMR64_LUT)
              continue;
-@@ -2465,7 +2473,7 @@
+@@ -2465,7 +2645,7 @@
              rt->guard = 1;
      }
      if (want_digit && !rt->single && !rt->piece && !force_wide && digit_any && digit_all) {
@@ -99,7 +405,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
          rt->wide = 0;
          rt->guard = 0;
      } else if (rt->wide) {
-@@ -2486,10 +2494,10 @@
+@@ -2486,10 +2666,10 @@
      int64_t piece_cross[2][3][4] = {0};
      if (rt->piece && !(e->o.measure & PI_MEASURE_PIECE_GENERAL) &&
          piece_params(p, q, t, rt->order, &fits32, piece_cross)) {
@@ -114,7 +420,7 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
              rt->guard = 0;
              rt->fast = 1;
          } else {
-@@ -2504,7 +2512,8 @@
+@@ -2504,7 +2684,8 @@
            p->tables_generation, p->route,
            rt->piece ? (rt->fast ? " (one MMR piece per channel)" : " (general reshape)") : "", p->chroma_kind[0],
            p->chroma_kind[1], rt->wide ? " (128-bit)" : "", p->dual, p->mmr_params[0][0], p->mmr_params[1][0],
@@ -124,23 +430,336 @@ diff -ruN orig/engine/pi_engine.c work/engine/pi_engine.c
      memcpy(e->sig, sig, sizeof(sig));
      e->tables_gen = p->tables_generation;
      e->have_tables = 1;
-@@ -2790,6 +2799,7 @@
-     k2[K2_OUTMODE] = (uint32_t)e->o.output_mode;
-     k2[K2_OUTBITS] = e->o.output_bits == 10 ? 10u : 8u;
-     k2[K2_TM_FLAGS] = tm_flags;
-+    k2[K2_QUAD] = k1[K1_QUAD];
+@@ -2546,11 +2727,59 @@
+     return 1;
  }
  
- struct band {
+-/* The input frames' SAND128 planes as texel buffers: in[0..1] BL luma,
+- * chroma; in[2..3] the EL's. */
+-static int bind_inputs(struct pi_engine *e, struct ctx *c, const AVFrame *bl, const AVFrame *el, struct params *q)
++/* The input frames' planes as texel buffers (SAND128 / NV15 fallback) or zero-copy
++ * linear RG32UI 2D sampled images (NV15 == 2, hardware Texture unit). */
++static int bind_inputs(struct pi_engine *e, struct ctx *c, const AVFrame *bl, const AVFrame *el, struct params *q,
++                       int *nv15_mode)
+ {
+     const AVFrame *f[2] = {bl, el};
++    int is_nv15 = frame_is_nv15(bl);
++    *nv15_mode = is_nv15 ? 1 : 0;
++
++    if (is_nv15 && e->nv15_img) {
++        struct nv15_import *nim[4] = {0};
++        int ok = 1;
++        for (int l = 0; l < 2 && ok; l++) {
++            const AVDRMFrameDescriptor *d = (const void *)f[l]->data[0];
++            const AVDRMLayerDescriptor *ly = &d->layers[0];
++            uint32_t *o = l ? q->el : q->bl;
++            if (e->first && (l == 0 || el != bl)) {
++                logf_(e, PI_LOG_DEBUG, "%s %dx%d (NV15 2D RG32UI), %d objects, planes at object %d +%td (pitch %td), object %d +%td",
++                      l ? "EL" : "BL", f[l]->width, f[l]->height, d->nb_objects, ly->planes[0].object_index,
++                      ly->planes[0].offset, ly->planes[0].pitch, ly->planes[1].object_index, ly->planes[1].offset);
++            }
++            for (int p = 0; p < 2 && ok; p++) {
++                int obj = ly->planes[p].object_index;
++                uint32_t ph = p == 0 ? (uint32_t)f[l]->height : (uint32_t)f[l]->height / 2u;
++                nim[l * 2 + p] = import_nv15_plane(e, d->objects[obj].fd, (uint64_t)ly->planes[p].offset,
++                                                   (uint32_t)ly->planes[p].pitch, ph);
++                if (!nim[l * 2 + p])
++                    ok = 0;
++            }
++            o[0] = 0;
++            o[1] = 0;
++            o[2] = (uint32_t)(ly->planes[0].pitch / 4);
++            o[3] = (uint32_t)(ly->planes[1].pitch / 4);
++        }
++        if (ok) {
++            VkDescriptorImageInfo ii[4];
++            VkWriteDescriptorSet wr[4];
++            for (int i = 0; i < 4; i++) {
++                nim[i]->last_used = e->serial;
++                nim[i]->refs++;
++                c->nv15_in[i] = nim[i];
++                ii[i] = (VkDescriptorImageInfo){e->sampler, nim[i]->img.view, VK_IMAGE_LAYOUT_GENERAL};
++                wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->ds,
++                                               .dstBinding = 19u + (uint32_t)i, .descriptorCount = 1,
++                                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++                                               .pImageInfo = &ii[i]};
++            }
++            vkUpdateDescriptorSets(e->dev, 4, wr, 0, NULL);
++            *nv15_mode = 2;
++            return 0;
++        }
++    }
++
+     VkBufferView views[6];
+     for (int l = 0; l < 2; l++) {
+         const AVDRMFrameDescriptor *d = (const void *)f[l]->data[0];   /* frame_ok checked it */
+@@ -2597,6 +2826,49 @@
+     return 0;
+ }
+ 
++static void pack_tables2d(const uint32_t *t, uint32_t *dst)
++{
++    /* Rows 0..2: T_DIGIT (3 x 1024 RGBA32UI) */
++    memcpy(dst, t + T_DIGIT, 3 * 1024 * 4 * sizeof(uint32_t));
++    /* Row 3: T_MAP[i], T_RES_Y[i], T_RES_Cb[i], T_RES_Cr[i] */
++    uint32_t *r3 = dst + 3 * 1024 * 4;
++    for (int i = 0; i < 1024; i++) {
++        r3[4 * i + 0] = t[T_MAP + i];
++        r3[4 * i + 1] = t[T_RES + i];
++        r3[4 * i + 2] = t[T_RES + 1024 + i];
++        r3[4 * i + 3] = t[T_RES + 2048 + i];
++    }
++    /* Row 4: T_SINGLE Y, Cb, Cr, 0 */
++    uint32_t *r4 = dst + 4 * 1024 * 4;
++    for (int i = 0; i < 1024; i++) {
++        r4[4 * i + 0] = t[T_SINGLE + i];
++        r4[4 * i + 1] = t[T_SINGLE + 1024 + i];
++        r4[4 * i + 2] = t[T_SINGLE + 2048 + i];
++        r4[4 * i + 3] = 0;
++    }
++    /* Row 5: T_CMAP Cb, Cr, 0, 0 */
++    uint32_t *r5 = dst + 5 * 1024 * 4;
++    for (int i = 0; i < 1024; i++) {
++        r5[4 * i + 0] = t[T_CMAP + i];
++        r5[4 * i + 1] = t[T_CMAP + 1024 + i];
++        r5[4 * i + 2] = 0;
++        r5[4 * i + 3] = 0;
++    }
++    /* Rows 6..8: T_LUTF (axis 0..2, Cb/Cr in .xy) */
++    for (int a = 0; a < 3; a++) {
++        uint32_t *ra = dst + (6 + a) * 1024 * 4;
++        const uint32_t *src = t + T_LUTF + a * 1024 * 2;
++        for (int i = 0; i < 1024; i++) {
++            ra[4 * i + 0] = src[2 * i + 0];
++            ra[4 * i + 1] = src[2 * i + 1];
++            ra[4 * i + 2] = 0;
++            ra[4 * i + 3] = 0;
++        }
++    }
++    /* Rows 9..11: T_LUT64 (3 x 1024 RGBA32UI) */
++    memcpy(dst + 9 * 1024 * 4, t + T_LUT64, 3 * 1024 * 4 * sizeof(uint32_t));
++}
++
+ static int mat3_inv(const double m[9], double inv[9])
+ {
+     double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+@@ -2849,40 +3121,63 @@
+  * and released to the display after (to: 0). */
+ static void ownership(struct pi_engine *e, struct ctx *c, struct pi_output *o, int acquire)
+ {
+-    if (!e->foreign)
+-        return;
+     uint32_t ours = e->qfam, foreign = VK_QUEUE_FAMILY_FOREIGN_EXT;
+     VkBufferMemoryBarrier bb[5];
+-    VkImageMemoryBarrier ib[2];
++    VkImageMemoryBarrier ib[6];
+     uint32_t nb = 0, ni = 0;
+     for (int i = 0; i < 4; i++) {
+         int seen = 0;
+         for (int j = 0; j < i; j++)
+-            seen |= c->in[j] == c->in[i];
+-        if (c->in[i] && !seen)
++            seen |= c->nv15_in[j] == c->nv15_in[i];
++        if (c->nv15_in[i] && !seen && (e->foreign || (acquire && !c->nv15_in[i]->initialized))) {
++            VkImageLayout old = (acquire && !c->nv15_in[i]->initialized) ? VK_IMAGE_LAYOUT_PREINITIALIZED
++                                                                         : VK_IMAGE_LAYOUT_GENERAL;
++            if (acquire)
++                c->nv15_in[i]->initialized = 1;
++            ib[ni++] = (VkImageMemoryBarrier){
++                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                .srcAccessMask = acquire ? 0 : VK_ACCESS_SHADER_READ_BIT,
++                .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0,
++                .oldLayout = old,
++                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++                .srcQueueFamilyIndex = e->foreign ? (acquire ? foreign : ours) : VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = e->foreign ? (acquire ? ours : foreign) : VK_QUEUE_FAMILY_IGNORED,
++                .image = c->nv15_in[i]->img.img,
++                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++        }
++    }
++    if (e->foreign) {
++        for (int i = 0; i < 4; i++) {
++            int seen = 0;
++            for (int j = 0; j < i; j++)
++                seen |= c->in[j] == c->in[i];
++            if (c->in[i] && !seen)
++                bb[nb++] = (VkBufferMemoryBarrier){.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++                                                   .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0,
++                                                   .srcQueueFamilyIndex = acquire ? foreign : ours,
++                                                   .dstQueueFamilyIndex = acquire ? ours : foreign,
++                                                   .buffer = c->in[i]->buf, .size = VK_WHOLE_SIZE};
++        }
++        if (o->copy_buf)
+             bb[nb++] = (VkBufferMemoryBarrier){.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+-                                               .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0,
++                                               .srcAccessMask = acquire ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT,
++                                               .dstAccessMask = acquire ? VK_ACCESS_TRANSFER_WRITE_BIT : 0,
+                                                .srcQueueFamilyIndex = acquire ? foreign : ours,
+-                                               .dstQueueFamilyIndex = acquire ? ours : foreign,
+-                                               .buffer = c->in[i]->buf, .size = VK_WHOLE_SIZE};
++                                               .dstQueueFamilyIndex = acquire ? ours : foreign, .buffer = o->copy_buf,
++                                               .size = VK_WHOLE_SIZE};
++        else
++            for (int h = 0; h < 2; h++)
++                ib[ni++] = (VkImageMemoryBarrier){
++                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                    .srcAccessMask = acquire ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++                    .dstAccessMask = acquire ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0,
++                    .oldLayout = acquire ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
++                    .newLayout = acquire ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
++                    .srcQueueFamilyIndex = acquire ? foreign : ours, .dstQueueFamilyIndex = acquire ? ours : foreign,
++                    .image = o->half[h].img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+     }
+-    if (o->copy_buf)
+-        bb[nb++] = (VkBufferMemoryBarrier){.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+-                                           .srcAccessMask = acquire ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT,
+-                                           .dstAccessMask = acquire ? VK_ACCESS_TRANSFER_WRITE_BIT : 0,
+-                                           .srcQueueFamilyIndex = acquire ? foreign : ours,
+-                                           .dstQueueFamilyIndex = acquire ? ours : foreign, .buffer = o->copy_buf,
+-                                           .size = VK_WHOLE_SIZE};
+-    else
+-        for (int h = 0; h < 2; h++)
+-            ib[ni++] = (VkImageMemoryBarrier){
+-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+-                .srcAccessMask = acquire ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+-                .dstAccessMask = acquire ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0,
+-                .oldLayout = acquire ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+-                .newLayout = acquire ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+-                .srcQueueFamilyIndex = acquire ? foreign : ours, .dstQueueFamilyIndex = acquire ? ours : foreign,
+-                .image = o->half[h].img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++    if (!nb && !ni)
++        return;
+     VkPipelineStageFlags src = acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                        : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+@@ -3129,6 +3424,39 @@
+         vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->qp, 0);
+     }
+     ownership(e, c, o, 1);
++    if (c->t2d_dirty) {
++        VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                                   .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++                                   .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = c->tables2d.img,
++                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++        vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
++                             0, NULL, 1, &ib);
++        VkBufferImageCopy cp = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++                                .imageExtent = {T2D_W, T2D_H, 1}};
++        vkCmdCopyBufferToImage(c->cmd, c->t2d_stage, c->tables2d.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
++        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL,
++                             0, NULL, 1, &ib);
++        c->t2d_dirty = 0;
++        c->t2d_read = 1;
++    } else if (!c->t2d_read) {
++        VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                                   .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++                                   .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = c->tables2d.img,
++                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++        vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
++                             NULL, 0, NULL, 1, &ib);
++        c->t2d_read = 1;
++    }
+     if (o->copy_buf) {
+         /* copy mode: the output's images and buffer may still be in an earlier
+          * render's copy (the render pass's own dependency covers attachments
+@@ -3611,6 +3939,7 @@
+     struct ctx *c = &e->c[e->next];
+     ctx_retire(e, c, 1);
+     imports_trim(e);
++    nv15_imports_trim(e);
+     uint32_t orc[PI_OVERLAY_RECTS][4] = {{0}};
+     int norc = f->overlay ? overlay_rects(f, orc) : 0;
+     struct pi_overlay *ov = norc ? f->overlay : NULL;
+@@ -3728,7 +4057,8 @@
+     /* inputs and tables */
+     struct params *q = c->pmap;
+     memcpy(q, &e->tmpl, sizeof(*q));
+-    if ((rc = bind_inputs(e, c, f->bl, f->el ? f->el : f->bl, q)))
++    int nv15_mode = 0;
++    if ((rc = bind_inputs(e, c, f->bl, f->el ? f->el : f->bl, q, &nv15_mode)))
+         goto release;
+     frame_params(e, p, f->el, oy, q);
+     uint32_t tm_flags = 0;
+@@ -3796,6 +4126,8 @@
+     }
+     if (c->tables_serial != e->tables_serial) {
+         memcpy(c->tmap, e->tables, T_WORDS * 4);
++        pack_tables2d(e->tables, c->t2d_map);
++        c->t2d_dirty = 1;
+         memcpy(c->rmap, p->reshape, sizeof(p->reshape));
+         c->tables_serial = e->tables_serial;
+     }
+@@ -3805,7 +4137,7 @@
+     /* pipelines */
+     uint32_t k1[K1_N], k2[K2_N], kb[K2_N] = {[K2_BARS] = 1, [K2_OUTMODE] = (uint32_t)e->o.output_mode,
+                                              [K2_OUTBITS] = e->o.output_bits == 10 ? 10u : 8u};
+-    keys(e, p, frame_is_nv15(f->bl), tm_flags, k1, k2);
++    keys(e, p, nv15_mode, tm_flags, k1, k2);
+     uint32_t k2i[K2_N];
+     memcpy(k2i, k2, sizeof(k2i));
+     k2i[K2_INTERIOR] = 1;
+@@ -3870,11 +4202,16 @@
+     e->first = 0;
+     return 0;
+ release:
+-    for (int i = 0; i < 4; i++)
++    for (int i = 0; i < 4; i++) {
+         if (c->in[i]) {
+             c->in[i]->refs--;
+             c->in[i] = NULL;
+         }
++        if (c->nv15_in[i]) {
++            c->nv15_in[i]->refs--;
++            c->nv15_in[i] = NULL;
++        }
++    }
+ out:
+     if (acquire_fd >= 0)
+         close(acquire_fd);
 diff -ruN orig/engine/shaders/common.glsl work/engine/shaders/common.glsl
 --- a/engine/shaders/common.glsl	2026-12-26 00:06:30
-+++ b/engine/shaders/common.glsl	2026-12-26 13:55:34
-@@ -120,6 +120,88 @@
-     return uvec4(lo32 & 1023u, (lo32 >> 10u) & 1023u, (lo32 >> 20u) & 1023u, s3 & 1023u);
- }
++++ b/engine/shaders/common.glsl	2026-12-26 14:37:13
+@@ -41,15 +41,18 @@
+     vec4 cd[24];       // P1 digit-split exact FP32 MMR: [c * 12 + o * 4 + part], c0..c3 for k = 3..6
+ } P;
  
-+// Single-window 30-bit read for guide_row (samples 2*cx-1, 2*cx, 2*cx+1) when QUAD == 0.
-+uint nv15_guide_noquad(usamplerBuffer buf, uint base_word, uint pitch_words, uint cx, uint row)
+-// The per-frame tables (pi_engine.c T_*), 32-bit words.
++// The per-frame tables (pi_engine.c T_*), 32-bit words, and 1024x12 RGBA32UI 2D image
++// (hardware Texture unit: rows 0..2 T_DIGIT, 3 T_MAP/T_RES, 4 T_SINGLE, 5 T_CMAP, 6..8 T_LUTF, 9..11 T_LUT64).
+ layout(binding = 1) uniform usamplerBuffer tables;
+ layout(binding = 2) uniform usamplerBuffer tables64;   // the same buffer as RG32UI
++layout(binding = 18) uniform usampler2D tables2d;
+ const int T_MAP = 0, T_RES = 1024, T_CMAP = 4096, T_LUTF = 6144, T_LUT64 = 12288, T_SINGLE = 24576,
+           T_WIDE = 27648, T_DIGIT = 27824;
+ 
+-// The BL luma as R32UI (NV15) and RG32UI (SAND word pairs: sand_even2).
++// The BL luma as R32UI (NV15==1), RG32UI texel buffer (SAND), and linear RG32UI 2D image (NV15==2).
+ layout(binding = 3) uniform usamplerBuffer bl_y;
+ layout(binding = 13) uniform usamplerBuffer bl_y2;
++layout(binding = 19) uniform usampler2D bl_y_img;
+ 
+ int edge(int p, uint n) { return clamp(p, 0, int(n) - 1); }
+ 
+@@ -116,6 +119,91 @@
+         s3 = w1 >> sh3;
+         if (sh3 > 22u)
+             s3 |= texelFetch(buf, int(idx + 2u)).r << (32u - sh3);
++    }
++    return uvec4(lo32 & 1023u, (lo32 >> 10u) & 1023u, (lo32 >> 20u) & 1023u, s3 & 1023u);
++}
++
++// Single-window 30-bit NV15 guide read on R32UI texel buffer (NV15 == 1).
++uint nv15_guide_buf(usamplerBuffer buf, uint base_word, uint pitch_words, uint cx, uint row)
 +{
 +    uint row_base = base_word + row * pitch_words;
 +    if (cx == 0u) {
@@ -156,157 +775,158 @@ diff -ruN orig/engine/shaders/common.glsl work/engine/shaders/common.glsl
 +    return ((v & 1023u) + 2u * ((v >> 10u) & 1023u) + ((v >> 20u) & 1023u) + 2u) >> 2;
 +}
 +
-+#ifdef PI_HAS_SUBGROUP_QUAD
-+// Branchless 1-fetch-per-lane horizontal quad-shared NV15 reads:
-+// A horizontal pair (2g, 2g+1) of single 10-bit samples spans 20 bits (always in 2 adjacent
-+// 32-bit words); a pair of 20-bit sample pairs spans 40 bits starting at sh0 in {0, 8, 16, 24}
-+// (sh0 + 39 <= 63, always in 2 adjacent 32-bit words). Each lane fetches one word and swaps
-+// with its horizontal mate.
-+uint nv15_sample_quad(usamplerBuffer buf, uint base_word, uint pitch_words, uint n, uint row)
++// ---- NV15 zero-copy linear RG32UI 2D image reads (NV15 == 2, hardware Texture unit) ----
++uint nv15_u64_extract(uvec2 t0, uint sh)
 +{
-+    uint g = n >> 1u, odd = n & 1u;
-+    uint bit0 = g * 20u, off = bit0 >> 5u, sh0 = bit0 & 31u;
-+    uint w = texelFetch(buf, int(base_word + row * pitch_words + min(off + odd, pitch_words - 1u))).r;
-+    uint ws = subgroupQuadSwapHorizontal(w);
-+    uint w0 = odd == 0u ? w : ws, w1 = odd == 0u ? ws : w;
-+    uint s = sh0 + odd * 10u;
-+    uint v = s >= 32u ? (w1 >> (s - 32u))
-+           : s == 0u  ? w0
-+                      : ((w0 >> s) | (w1 << (32u - s)));
++    return sh == 0u  ? t0.x
++         : sh < 32u  ? ((t0.x >> sh) | (t0.y << (32u - sh)))
++         : sh == 32u ? t0.y
++                     : (t0.y >> (sh - 32u));
++}
++
++uint nv15_img_sample(usampler2D img, uint n, uint row)
++{
++    uint bit = n * 10u, x = bit >> 6u, sh = bit & 63u;
++    uvec2 t0 = texelFetch(img, ivec2(int(x), int(row)), 0).rg;
++    uint v = nv15_u64_extract(t0, sh);
++    if (sh > 54u)
++        v |= texelFetch(img, ivec2(int(x + 1u), int(row)), 0).r << (64u - sh);
 +    return v & 1023u;
 +}
 +
-+uvec2 nv15_even2_quad(usamplerBuffer buf, uint base_word, uint pitch_words, uint q, uint row)
++uvec2 nv15_img_even2(usampler2D img, uint q, uint row)
 +{
-+    uint g = q >> 1u, odd = q & 1u;
-+    uint bit0 = g * 40u, off = bit0 >> 5u, sh0 = bit0 & 31u;
-+    uint w = texelFetch(buf, int(base_word + row * pitch_words + min(off + odd, pitch_words - 1u))).r;
-+    uint ws = subgroupQuadSwapHorizontal(w);
-+    uint w0 = odd == 0u ? w : ws, w1 = odd == 0u ? ws : w;
-+    uint s = sh0 + odd * 20u;
-+    uint v = s >= 32u ? (w1 >> (s - 32u))
-+           : s == 0u  ? w0
-+                      : ((w0 >> s) | (w1 << (32u - s)));
++    uint bit = q * 20u, x = bit >> 6u, sh = bit & 63u;
++    uvec2 t0 = texelFetch(img, ivec2(int(x), int(row)), 0).rg;
++    uint v = nv15_u64_extract(t0, sh);
++    if (sh > 44u)
++        v |= texelFetch(img, ivec2(int(x + 1u), int(row)), 0).r << (64u - sh);
 +    return uvec2(v & 1023u, (v >> 10u) & 1023u);
 +}
 +
-+uint nv15_guide_quad(usamplerBuffer buf, uint base_word, uint pitch_words, uint cx, uint row)
++uint nv15_img_guide(usampler2D img, uint cx, uint row)
 +{
-+    uint g = cx >> 1u, odd = cx & 1u;
-+    uint bit0 = g * 40u, off = bit0 >> 5u, sh0 = bit0 & 31u;
-+    uint row_base = base_word + row * pitch_words;
-+    uint w = texelFetch(buf, int(row_base + min(off + odd, pitch_words - 1u))).r;
-+    uint ws = subgroupQuadSwapHorizontal(w);
-+    uint w0 = odd == 0u ? w : ws, w1 = odd == 0u ? ws : w;
-+    uint s = sh0 + odd * 20u;
-+    uint v = s >= 32u ? (w1 >> (s - 32u))
-+           : s == 0u  ? w0
-+                      : ((w0 >> s) | (w1 << (32u - s)));
-+    uint p1 = v & 1023u, p2 = (v >> 10u) & 1023u;
-+    uint p0;
-+    if (odd == 0u) {
-+        if (g == 0u)
-+            p0 = p1;
-+        else if (sh0 >= 16u)
-+            p0 = (w0 >> (sh0 - 10u)) & 1023u;
-+        else {
-+            uint wm = texelFetch(buf, int(row_base + off - 1u)).r;
-+            p0 = sh0 == 0u ? (wm >> 22u) : (((wm >> 30u) | (w0 << 2u)) & 1023u);
-+        }
-+    } else {
-+        uint s0 = sh0 + 10u;
-+        p0 = (s0 >= 32u ? (w1 >> (s0 - 32u)) : ((w0 >> s0) | (w1 << (32u - s0)))) & 1023u;
++    if (cx == 0u) {
++        uint w0 = texelFetch(img, ivec2(0, int(row)), 0).r;
++        uint p1 = w0 & 1023u, p2 = (w0 >> 10u) & 1023u;
++        return (p1 + 2u * p1 + p2 + 2u) >> 2;
 +    }
-+    return (p0 + 2u * p1 + p2 + 2u) >> 2;
++    uint bit = cx * 20u - 10u, x = bit >> 6u, sh = bit & 63u;
++    uvec2 t0 = texelFetch(img, ivec2(int(x), int(row)), 0).rg;
++    uint v = nv15_u64_extract(t0, sh);
++    if (sh > 34u)
++        v |= texelFetch(img, ivec2(int(x + 1u), int(row)), 0).r << (64u - sh);
++    return ((v & 1023u) + 2u * ((v >> 10u) & 1023u) + ((v >> 20u) & 1023u) + 2u) >> 2;
 +}
-+#endif
 +
- // a + b, mod 2^64 (lo, hi words)
- uvec2 add64(uvec2 a, uvec2 b)
- {
++uvec4 nv15_img_4(usampler2D img, uint n, uint row)
++{
++    uint bit = n * 10u, x = bit >> 6u, sh = bit & 63u;
++    uvec2 t0 = texelFetch(img, ivec2(int(x), int(row)), 0).rg;
++    uint lo32 = nv15_u64_extract(t0, sh);
++    uint s3;
++    if (sh > 34u) {
++        uvec2 t1 = texelFetch(img, ivec2(int(x + 1u), int(row)), 0).rg;
++        lo32 |= t1.x << (64u - sh);
++        uint s3_sh = sh - 34u;
++        s3 = t1.x >> s3_sh;
++        if (s3_sh > 22u)
++            s3 |= t1.y << (32u - s3_sh);
++    } else if (sh > 24u) {
++        uint t1x = texelFetch(img, ivec2(int(x + 1u), int(row)), 0).r;
++        uint s3_in0 = sh - 2u;
++        s3 = (t0.y >> s3_in0) | (t1x << (32u - s3_in0));
++    } else {
++        uint s3_bit = sh + 30u;
++        s3 = s3_bit < 32u ? ((t0.x >> s3_bit) | (t0.y << (32u - s3_bit))) : (t0.y >> (s3_bit - 32u));
+     }
+     return uvec4(lo32 & 1023u, (lo32 >> 10u) & 1023u, (lo32 >> 20u) & 1023u, s3 & 1023u);
+ }
 diff -ruN orig/engine/shaders/el_chroma.glsl work/engine/shaders/el_chroma.glsl
 --- a/engine/shaders/el_chroma.glsl	2026-12-26 00:06:29
-+++ b/engine/shaders/el_chroma.glsl	2026-12-26 13:55:34
-@@ -42,7 +42,56 @@
++++ b/engine/shaders/el_chroma.glsl	2026-12-26 14:37:13
+@@ -5,6 +5,8 @@
+ layout(binding = 4) uniform usamplerBuffer bl_c;
+ layout(binding = 6) uniform usamplerBuffer el_c;
+ layout(binding = 14) uniform usamplerBuffer bl_c2;   // the BL chroma as RG32UI: word pairs
++layout(binding = 20) uniform usampler2D bl_c_img;    // NV15==2: linear RG32UI 2D image
++layout(binding = 22) uniform usampler2D el_c_img;    // NV15==2: linear RG32UI 2D image
+ // The chroma phase method (the stream's selector).
+ layout(constant_id = 1) const uint METHOD = 2;
+ // The EL upscale (pi_engine.h enum pi_el_upscale): 0 bilinear, 1 CCM
+@@ -42,15 +44,38 @@
  }
  uvec2 bl_chroma(uint cx, uint row)
  {
--    return NV15 != 0u ? nv15_even2(bl_c, P.bl.y, P.bl.w, cx, row) : sand_even2(bl_c2, P.bl.y, P.bl.w, cx, row);
-+    uint r = min(row, P.size.w - 1u);
-+    if (NV15 != 0u)
-+        return QUAD != 0u ? nv15_even2_quad(bl_c, P.bl.y, P.bl.w, cx, r)
-+                          : nv15_even2(bl_c, P.bl.y, P.bl.w, cx, r);
-+    return sand_even2(bl_c2, P.bl.y, P.bl.w, cx, r);
-+}
-+
-+// Single-column BL chroma phase (avoids fetching & filtering the unused cx + 1 column),
-+// with vertical quad sharing of overlapping rows when QUAD != 0.
++    if (NV15 == 2u)
++        return nv15_img_even2(bl_c_img, cx, row);
+     return NV15 != 0u ? nv15_even2(bl_c, P.bl.y, P.bl.w, cx, row) : sand_even2(bl_c2, P.bl.y, P.bl.w, cx, row);
+ }
+ 
++// Single-column BL chroma phase (avoids fetching & filtering the unused cx + 1 column).
 +uvec2 bl_phase(uint cx, int row, uint h)
 +{
++    uint y = uint(edge(row, h));
 +    uvec2 res;
 +    if (METHOD == 2u)
-+        res = min(bl_chroma(cx, uint(edge(row, h))), uvec2(1023u));
++        res = min(bl_chroma(cx, y), uvec2(1023u));
 +    else if (METHOD == 0u) {
-+        uvec2 r0, r1;
-+        if (QUAD != 0u) {
-+            bool odd_y = (row & 1) != 0;
-+            r0 = bl_chroma(cx, uint(edge(row, h)));
-+            uvec2 sw = subgroupQuadSwapVertical(r0);
-+            r1 = odd_y ? bl_chroma(cx, uint(edge(row + 1, h))) : sw;
-+        } else {
-+            r0 = bl_chroma(cx, uint(edge(row, h)));
-+            r1 = bl_chroma(cx, uint(edge(row + 1, h)));
-+        }
-+        ivec2 v = 3 * ivec2(r0) + ivec2(r1);
++        ivec2 v = 3 * ivec2(bl_chroma(cx, y)) + ivec2(bl_chroma(cx, uint(edge(int(y) + 1, h))));
 +        res = min(uvec2(max(v + 2, ivec2(0)) >> 2), uvec2(1023u));
 +    } else {
-+        ivec2 m1, m0, p1, p2;
-+        if (QUAD != 0u) {
-+            int k0 = row & ~1;
-+            bool odd_y = (row & 1) != 0;
-+            uvec2 r_end = bl_chroma(cx, uint(edge(odd_y ? k0 + 3 : k0 - 1, h)));
-+            uvec2 r_mid = bl_chroma(cx, uint(edge(row, h)));
-+            uvec2 r_mid_s = subgroupQuadSwapVertical(r_mid);
-+            uvec2 r_p2 = bl_chroma(cx, uint(edge(k0 + 2, h)));
-+            m1 = ivec2(odd_y ? r_mid_s : r_end);
-+            m0 = ivec2(r_mid);
-+            p1 = ivec2(odd_y ? r_p2 : r_mid_s);
-+            p2 = ivec2(odd_y ? r_end : r_p2);
-+        } else {
-+            m1 = ivec2(bl_chroma(cx, uint(edge(row - 1, h))));
-+            m0 = ivec2(bl_chroma(cx, uint(edge(row, h))));
-+            p1 = ivec2(bl_chroma(cx, uint(edge(row + 1, h))));
-+            p2 = ivec2(bl_chroma(cx, uint(edge(row + 2, h))));
-+        }
-+        ivec2 v = -9 * m1 + 111 * m0 + 29 * p1 - 3 * p2;
++        ivec2 v = -9 * ivec2(bl_chroma(cx, uint(edge(int(y) - 1, h)))) + 111 * ivec2(bl_chroma(cx, y)) +
++                  29 * ivec2(bl_chroma(cx, uint(edge(int(y) + 1, h)))) -
++                  3 * ivec2(bl_chroma(cx, uint(edge(int(y) + 2, h))));
 +        res = min(uvec2(max(v + 64, ivec2(0)) >> 7), uvec2(1023u));
 +    }
 +    return res;
- }
- 
++}
++
  // (Cb, Cr) of chroma column x and of x + 1 (clamped to the plane: the last
-diff -ruN orig/engine/shaders/p0_elv.frag work/engine/shaders/p0_elv.frag
---- a/engine/shaders/p0_elv.frag	2026-11-12 01:52:29
-+++ b/engine/shaders/p0_elv.frag	2026-12-26 13:55:34
-@@ -3,6 +3,7 @@
- #extension GL_GOOGLE_include_directive : require
- #extension GL_KHR_shader_subgroup_quad : require
- #extension GL_KHR_shader_subgroup_shuffle : require
-+#define PI_HAS_SUBGROUP_QUAD 1
- // Pass 0, for the FEL's sharper EL upscales (pi_engine.h PI_EL_ANNEX_B,
- // PI_EL_BICUBIC, PI_EL_LANCZOS): one fragment per EL chroma column ex and
- // chroma row k (ew x ch, over pass 1's rows), writing the EL chroma's phase
+ // column's pair is read with its left neighbour, in the plane)
+ uvec4 uvq(bool enh, uint x, uint row)
+ {
+     uint cw = enh ? P.el_size.x : P.size.z, n = 2u * min(x, cw - 2u);
+-    uvec4 q = NV15 != 0u
++    uvec4 q = NV15 == 2u
++        ? (enh ? nv15_img_4(el_c_img, n, row) : nv15_img_4(bl_c_img, n, row))
++        : NV15 != 0u
+         ? (enh ? nv15_4(el_c, P.el.y, P.el.w, n, row) : nv15_4(bl_c, P.bl.y, P.bl.w, n, row))
+         : (enh ? sand4(el_c, P.el.y, P.el.w, n, row) : sand4(bl_c, P.bl.y, P.bl.w, n, row));
+     return x + 1u < cw ? q : q.zwzw;
 diff -ruN orig/engine/shaders/p1_chroma.frag work/engine/shaders/p1_chroma.frag
 --- a/engine/shaders/p1_chroma.frag	2026-12-26 00:06:30
-+++ b/engine/shaders/p1_chroma.frag	2026-12-26 13:55:34
-@@ -3,6 +3,7 @@
- #extension GL_GOOGLE_include_directive : require
- #extension GL_KHR_shader_subgroup_quad : require
- #extension GL_KHR_shader_subgroup_shuffle : require
-+#define PI_HAS_SUBGROUP_QUAD 1
- // Pass 1, one fragment per 4:2:0 chroma sample (cx, k), cw x ch:
- //   - the reconstructed chroma (12-bit Cb, Cr): BL chroma phase, the luma
- //     guide, the EL chroma (phase, 64/192 vertical, bilinear or Annex B's
++++ b/engine/shaders/p1_chroma.frag	2026-12-26 14:37:14
+@@ -20,6 +20,7 @@
+ layout(binding = 5) uniform usamplerBuffer el_y;
+ layout(binding = 10) uniform usamplerBuffer tables128;   // the tables as RGBA32UI
+ layout(binding = 12) uniform usampler2D el_cv;          // P0: the EL chroma's vertical filter (ELUP != 0)
++layout(binding = 21) uniform usampler2D el_y_img;       // NV15==2: linear RG32UI 2D image
+ layout(location = 0) out uvec2 o_chroma;
+ layout(location = 1) out uvec2 o_el;   // R16UI (.x), or RG16UI: Annex B's vertical pairs
+ 
+@@ -134,9 +135,9 @@
+     return int(v.y) < 0 ? 0u : min(r, 65535u);
+ }
+ 
+-// The univariate tables, Cb and Cr interleaved (one fetch for both).
+-vec2 lutf(uint t, uint i) { return uintBitsToFloat(texelFetch(tables64, T_LUTF / 2 + int(t * 1024u + i)).rg); }
+-uvec4 lut64(uint t, uint i) { return texelFetch(tables128, T_LUT64 / 4 + int(t * 1024u + i)); }
++// The univariate tables via 2D RGBA32UI image (hardware Texture unit).
++vec2 lutf(uint t, uint i) { return uintBitsToFloat(texelFetch(tables2d, ivec2(int(i), int(6u + t)), 0).rg); }
++uvec4 lut64(uint t, uint i) { return texelFetch(tables2d, ivec2(int(i), int(9u + t)), 0); }
+ 
+ // One table fetch of the float MMR (Cb's, Cr's entries; both: one fetch).
+ vec2 float_lut(uint t, uint i0, uint i1, bool both)
+@@ -403,7 +404,7 @@
+ // 64-bit results with zero 64-bit integer emulation.
+ uvec4 digit_lut4(uint t, uint i)
+ {
+-    return texelFetch(tables128, T_DIGIT / 4 + int(t * 1024u + i));
++    return texelFetch(tables2d, ivec2(int(i), int(t)), 0);
+ }
+ 
+ void digit_unpack(uvec2 w, out vec4 a03, out float a4)
 @@ -412,79 +413,22 @@
      a4 = float(int((uint(int(w.y) >> 10) << 2u) | (w.x >> 30u)));
  }
@@ -524,7 +1144,7 @@ diff -ruN orig/engine/shaders/p1_chroma.frag work/engine/shaders/p1_chroma.frag
      return uvec2(m0, m1);
  }
  
-@@ -557,19 +585,17 @@
+@@ -557,12 +585,10 @@
  // previous word's last sample (pixel 0 itself at cx 0).
  uint guide_row(uint cx, uint y)
  {
@@ -534,35 +1154,32 @@ diff -ruN orig/engine/shaders/p1_chroma.frag work/engine/shaders/p1_chroma.frag
 -        uvec2 p12 = nv15_even2(bl_y, P.bl.x, P.bl.z, cx, y);
 -        return (p0 + 2u * p12.x + p12.y + 2u) >> 2;
 -    }
-+    uint ry = min(y, P.size.y - 1u);
++    if (NV15 == 2u)
++        return nv15_img_guide(bl_y_img, cx, y);
 +    if (NV15 != 0u)
-+        return QUAD != 0u ? nv15_guide_quad(bl_y, P.bl.x, P.bl.z, cx, ry)
-+                          : nv15_guide_noquad(bl_y, P.bl.x, P.bl.z, cx, ry);
++        return nv15_guide_buf(bl_y, P.bl.x, P.bl.z, cx, y);
      uint m = div3(cx), s = cx - 3u * m, w = 2u * m;
--    uvec2 a = texelFetch(bl_y2, sand_index(P.bl.x, P.bl.z, w, y) >> 1).rg;
-+    uvec2 a = texelFetch(bl_y2, sand_index(P.bl.x, P.bl.z, w, ry) >> 1).rg;
+     uvec2 a = texelFetch(bl_y2, sand_index(P.bl.x, P.bl.z, w, y) >> 1).rg;
      uint p0 = (s == 2u ? a.y : a.x) >> (s == 0u ? 0u : s == 1u ? 20u : 10u);   // 2cx
-     uint p1 = (s != 0u ? a.y : a.x) >> (s == 0u ? 10u : s == 1u ? 0u : 20u);   // 2cx + 1
-     uint pm;                                                                    // 2cx - 1
-     if (s == 0u)
--        pm = cx != 0u ? word(bl_y, P.bl.x, P.bl.z, w - 1u, y) >> 20 : a.x;
-+        pm = cx != 0u ? word(bl_y, P.bl.x, P.bl.z, w - 1u, ry) >> 20 : a.x;
-     else
-         pm = s == 1u ? a.x >> 10 : a.y;
-     return ((pm & 1023u) + 2u * (p0 & 1023u) + (p1 & 1023u) + 2u) >> 2;
-@@ -616,7 +642,10 @@
+@@ -616,6 +642,8 @@
  uint el_row(uint cx, int row)
  {
      uint r = uint(clamp(row, 0, int(P.size.w) - 1));
--    return NV15 != 0u ? nv15_sample(el_y, P.el.x, P.el.z, cx, r) : sand1(el_y, P.el.x, P.el.z, cx, r);
-+    if (NV15 != 0u)
-+        return QUAD != 0u ? nv15_sample_quad(el_y, P.el.x, P.el.z, cx, r)
-+                          : nv15_sample(el_y, P.el.x, P.el.z, cx, r);
-+    return sand1(el_y, P.el.x, P.el.z, cx, r);
++    if (NV15 == 2u)
++        return nv15_img_sample(el_y_img, cx, r);
+     return NV15 != 0u ? nv15_sample(el_y, P.el.x, P.el.z, cx, r) : sand1(el_y, P.el.x, P.el.z, cx, r);
  }
  uvec2 el_pair(uint cx, uint k)
- {
-@@ -642,8 +671,7 @@
+@@ -632,7 +660,7 @@
+     uint cx = uint(gl_FragCoord.x), k = uint(gl_FragCoord.y);
+     if (SINGLE != 0u) {
+         uvec2 c = min(bl_chroma(cx, k), uvec2(1023u));
+-        o_chroma = uvec2(texelFetch(tables, T_SINGLE + 1024 + int(c.x)).r, texelFetch(tables, T_SINGLE + 2048 + int(c.y)).r);
++        o_chroma = uvec2(texelFetch(tables2d, ivec2(int(c.x), 4), 0).y, texelFetch(tables2d, ivec2(int(c.y), 4), 0).z);
+         o_el = uvec2(0u);
+     } else if (PIECE == 2u) {
+         // 48 bits: Cb, Cr of row 2k, then of row 2k+1, 12 bits each
+@@ -642,8 +670,7 @@
      } else {
          o_el = PIECE != 0u ? uvec2(0u)
                             : ELUP == 1u ? el_pair(cx, k)
@@ -572,7 +1189,7 @@ diff -ruN orig/engine/shaders/p1_chroma.frag work/engine/shaders/p1_chroma.frag
  
          // the luma guide: [1 2 1] / 4 on each of the block's rows (pixels
          // 2cx-1 .. 2cx+1, the first clamped), rows averaged
-@@ -651,7 +679,7 @@
+@@ -651,7 +678,7 @@
          if (PIECE == 1u)   // the 4:2:0 layout: the decoded chroma and the guide
              o_chroma = reshape_chroma(guide, min(bl_chroma(cx, k), uvec2(1023u)));
          else {
@@ -581,45 +1198,55 @@ diff -ruN orig/engine/shaders/p1_chroma.frag work/engine/shaders/p1_chroma.frag
  
              // the EL chroma at (cx, k): co-sited horizontally, bilinear (or
              // Annex B's 8-tap) between
+@@ -664,7 +691,8 @@
+             else
+                 e = uvec2(min(evc(int(cx >> 1), k), ivec2(1023)));
+ 
+-            ivec2 r = ivec2(int(texelFetch(tables, T_RES + 1024 + int(e.x)).r), int(texelFetch(tables, T_RES + 2048 + int(e.y)).r));
++            ivec2 r = ivec2(int(texelFetch(tables2d, ivec2(int(e.x), 3), 0).z),
++                            int(texelFetch(tables2d, ivec2(int(e.y), 3), 0).w));
+             uvec3 s = uvec3(guide, bp.x, bp.y);
+             if (EL_OUT != 0u)
+                 o_chroma = e;
+@@ -679,8 +707,8 @@
+                 uvec2 mm = (KIND0 != 0u || KIND1 != 0u)
+                                ? mmr(clamp(s, P.lo[0].xyz, P.hi[0].xyz), clamp(s, P.lo[1].xyz, P.hi[1].xyz), false, r)
+                                : uvec2(0u);
+-                o_chroma = uvec2(KIND0 == 0u ? recon(texelFetch(tables, T_CMAP + int(bp.x)).r, r.x) : mm.x,
+-                                 KIND1 == 0u ? recon(texelFetch(tables, T_CMAP + 1024 + int(bp.y)).r, r.y) : mm.y);
++                o_chroma = uvec2(KIND0 == 0u ? recon(texelFetch(tables2d, ivec2(int(bp.x), 5), 0).x, r.x) : mm.x,
++                                 KIND1 == 0u ? recon(texelFetch(tables2d, ivec2(int(bp.y), 5), 0).y, r.y) : mm.y);
+             }
+         }
+     }
 diff -ruN orig/engine/shaders/p2_pack.frag work/engine/shaders/p2_pack.frag
 --- a/engine/shaders/p2_pack.frag	2026-12-26 00:06:30
-+++ b/engine/shaders/p2_pack.frag	2026-12-26 13:56:03
-@@ -1,6 +1,8 @@
- #version 450
- // SPDX-License-Identifier: GPL-2.0-or-later
- #extension GL_GOOGLE_include_directive : require
-+#extension GL_KHR_shader_subgroup_quad : require
-+#define PI_HAS_SUBGROUP_QUAD 1
- // Pass 2 (the 4:2:2 filter and the pack, fused): one fragment per 4:2:0
- // chroma sample (px, k), cw x ch, writing the 2 x 2 block of output pixels
- // x = 2px, 2px+1 by rows 2k, 2k+1 into the linear scanout buffer itself: two
-@@ -64,6 +66,7 @@
- //   bit 2: SDR BT.2020 -> BT.709 gamut matrix
- //   bit 3: SDR Gamma 2.4 (else Gamma 2.2)
- layout(constant_id = 13) const uint TM_FLAGS = 0;
-+layout(constant_id = 14) const uint QUAD = 0;
- layout(binding = 16) uniform sampler2D overlay_codes;   // PO: (Y, Cb, Cr) x alpha / 4096, alpha
- layout(binding = 17) uniform samplerBuffer pq_lut;      // PQ EOTF/OETF + SDR Gamma 2.2/2.4 LUTs
- 
-@@ -75,9 +78,14 @@
++++ b/engine/shaders/p2_pack.frag	2026-12-26 14:37:14
+@@ -75,6 +75,8 @@
  {
      if ((ABLATE & 8u) != 0u)
          return uvec4(px, px + 1u, px + y0, px) & 1023u;
--    if (NV15 != 0u)
--        return uvec4(nv15_even2(bl_y, P.bl.x, P.bl.z, px, y0), nv15_even2(bl_y, P.bl.x, P.bl.z, px, y0 + 1u));
--    return uvec4(sand_even2(bl_y2, P.bl.x, P.bl.z, px, y0), sand_even2(bl_y2, P.bl.x, P.bl.z, px, y0 + 1u));
-+    uint r0 = min(y0, P.size.y - 1u), r1 = min(y0 + 1u, P.size.y - 1u);
-+    if (NV15 != 0u) {
-+        if (QUAD != 0u)
-+            return uvec4(nv15_even2_quad(bl_y, P.bl.x, P.bl.z, px, r0),
-+                         nv15_even2_quad(bl_y, P.bl.x, P.bl.z, px, r1));
-+        return uvec4(nv15_even2(bl_y, P.bl.x, P.bl.z, px, r0), nv15_even2(bl_y, P.bl.x, P.bl.z, px, r1));
-+    }
-+    return uvec4(sand_even2(bl_y2, P.bl.x, P.bl.z, px, r0), sand_even2(bl_y2, P.bl.x, P.bl.z, px, r1));
++    if (NV15 == 2u)
++        return uvec4(nv15_img_even2(bl_y_img, px, y0), nv15_img_even2(bl_y_img, px, y0 + 1u));
+     if (NV15 != 0u)
+         return uvec4(nv15_even2(bl_y, P.bl.x, P.bl.z, px, y0), nv15_even2(bl_y, P.bl.x, P.bl.z, px, y0 + 1u));
+     return uvec4(sand_even2(bl_y2, P.bl.x, P.bl.z, px, y0), sand_even2(bl_y2, P.bl.x, P.bl.z, px, y0 + 1u));
+@@ -83,11 +85,11 @@
+ uint luma(uint base, uint e)
+ {
+     if (SINGLE != 0u)
+-        return texelFetch(tables, T_SINGLE + int(base)).r;
++        return texelFetch(tables2d, ivec2(int(base), 4), 0).x;
+     if ((ABLATE & 1u) != 0u)
+         return base + e;
+-    // T_MAP holds mapping + 8: recon() is then one add, shift and clamp
+-    int t = int(texelFetch(tables, T_MAP + int(base)).r) + int(texelFetch(tables, T_RES + int(e)).r);
++    // row 3 of tables2d: .x = mapping + 8, .y = residual_y
++    int t = int(texelFetch(tables2d, ivec2(int(base), 3), 0).x) + int(texelFetch(tables2d, ivec2(int(e), 3), 0).y);
+     return uint(clamp(t >> 4, 0, 4095));
  }
  
- uint luma(uint base, uint e)
-@@ -132,11 +140,19 @@
+@@ -132,11 +134,19 @@
      return (float(a) + 0.5) * (1.0 / 16.0) - 0.5;
  }
  
@@ -643,27 +1270,7 @@ diff -ruN orig/engine/shaders/p2_pack.frag work/engine/shaders/p2_pack.frag
      vec3 enc;
      if (OUTMODE == 1u && (TM_FLAGS & 1u) == 0u) {
          enc = nl;
-@@ -199,11 +215,18 @@
-     return PI_PACK(yy, c);
- }
- 
-+vec2 crow_at(uint cx, int row, int last)
-+{
-+    if ((ABLATE & 4u) != 0u)
-+        return vec2(uvec2(cx + uint(row), uint(last)) & 4095u);
-+    return vec2(texelFetch(chroma420, ivec2(int(min(cx, P.size.z - 1u)), clamp(row, 0, last)), 0).rg);
-+}
-+
- vec2 crow(uint cx, int k, int i, int last)
- {
-     if ((ABLATE & 4u) != 0u)
-         return vec2(uvec2(cx + uint(i), uint(k)) & 4095u);
--    return vec2(texelFetch(chroma420, ivec2(cx, clamp(k + i - 3, 0, last)), 0).rg);
-+    return vec2(texelFetch(chroma420, ivec2(int(min(cx, P.size.z - 1u)), clamp(k + i - 3, 0, last)), 0).rg);
- }
- 
- // The 4:2:2 phases (rows 2k: e, 2k+1: d) of one chroma column from its rows
-@@ -385,8 +408,10 @@
+@@ -385,8 +395,10 @@
      if (OVERLAY != 0u)
          overlay(x, y, yy, c);
      if (OUTMODE != 0u) {
@@ -676,66 +1283,9 @@ diff -ruN orig/engine/shaders/p2_pack.frag work/engine/shaders/p2_pack.frag
          return;
      }
      top = uvec2(finish(x, y, yy.x, c.x), finish(x + 1u, y, yy.y, c.y));
-@@ -446,14 +471,51 @@
-         e = uvec2(a.x & 4095u, (a.x >> 12) | ((a.y & 255u) << 4));
-         d = uvec2((a.y >> 8) | ((b & 15u) << 8), b >> 4);
-     } else if (ANNEXB != 0u) {
--        vec2 r0 = crow(px, kk, 0, last), r1 = crow(px, kk, 1, last), r2 = crow(px, kk, 2, last),
--             r3 = crow(px, kk, 3, last), r4 = crow(px, kk, 4, last), r5 = crow(px, kk, 5, last),
--             r6 = crow(px, kk, 6, last);
--        vec2 r7 = TOP_LEFT != 0u ? crow(px, kk, 7, last) : vec2(0.0);
-+        vec2 r0, r1, r2, r3, r4, r5, r6, r7;
-+        if (QUAD != 0u && (ABLATE & 4u) == 0u) {
-+            bool odd_y = (uint(gl_FragCoord.y) & 1u) != 0u;
-+            int k0 = kk - int(odd_y);
-+            int off = odd_y ? 1 : 0;
-+            vec2 a0 = crow_at(px, k0 - 3 + off, last);
-+            vec2 a1 = crow_at(px, k0 - 1 + off, last);
-+            vec2 a2 = crow_at(px, k0 + 1 + off, last);
-+            vec2 a3 = crow_at(px, k0 + 3 + off, last);
-+            vec2 b0 = subgroupQuadSwapVertical(a0);
-+            vec2 b1 = subgroupQuadSwapVertical(a1);
-+            vec2 b2 = subgroupQuadSwapVertical(a2);
-+            vec2 b3 = subgroupQuadSwapVertical(a3);
-+            r0 = a0;
-+            r1 = odd_y ? b1 : b0;
-+            r2 = a1;
-+            r3 = odd_y ? b2 : b1;
-+            r4 = a2;
-+            r5 = odd_y ? b3 : b2;
-+            r6 = a3;
-+            r7 = TOP_LEFT != 0u ? (odd_y ? crow_at(px, k0 + 5, last) : b3) : vec2(0.0);
-+        } else {
-+            r0 = crow(px, kk, 0, last);
-+            r1 = crow(px, kk, 1, last);
-+            r2 = crow(px, kk, 2, last);
-+            r3 = crow(px, kk, 3, last);
-+            r4 = crow(px, kk, 4, last);
-+            r5 = crow(px, kk, 5, last);
-+            r6 = crow(px, kk, 6, last);
-+            r7 = TOP_LEFT != 0u ? crow(px, kk, 7, last) : vec2(0.0);
-+        }
-         phases(r0, r1, r2, r3, r4, r5, r6, r7, e, d);
-     } else {
-         vec2 z = vec2(0.0);
--        phases(z, z, crow(px, kk, 2, last), crow(px, kk, 3, last), crow(px, kk, 4, last), z, z, z, e, d);
-+        if (QUAD != 0u && (ABLATE & 4u) == 0u) {
-+            bool odd_y = (uint(gl_FragCoord.y) & 1u) != 0u;
-+            int k0 = kk - int(odd_y);
-+            int off = odd_y ? 1 : 0;
-+            vec2 a0 = crow_at(px, k0 - 1 + off, last);
-+            vec2 a1 = crow_at(px, k0 + 1 + off, last);
-+            vec2 b0 = subgroupQuadSwapVertical(a0);
-+            vec2 b1 = subgroupQuadSwapVertical(a1);
-+            phases(z, z, a0, odd_y ? b1 : b0, a1, z, z, z, e, d);
-+        } else
-+            phases(z, z, crow(px, kk, 2, last), crow(px, kk, 3, last), crow(px, kk, 4, last), z, z, z, e, d);
-     }
- 
-     // EL luma rows k-1, k, k+1 at columns px, px + 1: two gathers
 diff -ruN orig/engine/shaders/po_overlay.frag work/engine/shaders/po_overlay.frag
 --- a/engine/shaders/po_overlay.frag	2026-11-12 01:52:29
-+++ b/engine/shaders/po_overlay.frag	2026-12-26 13:55:35
++++ b/engine/shaders/po_overlay.frag	2026-12-26 14:37:15
 @@ -10,8 +10,19 @@
  #include "common.glsl"
  
