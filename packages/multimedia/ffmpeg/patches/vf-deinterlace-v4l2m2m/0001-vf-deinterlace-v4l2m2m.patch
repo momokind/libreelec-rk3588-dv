@@ -40,7 +40,7 @@ new file mode 100644
 index 000000000000..ef015bb76453
 --- /dev/null
 +++ b/libavfilter/vf_deinterlace_v4l2m2m.c
-@@ -0,0 +1,1042 @@
+@@ -0,0 +1,1051 @@
 +/*
 + * This file is part of FFmpeg.
 + *
@@ -864,13 +864,22 @@ index 000000000000..ef015bb76453
 +
 +    output_frame_2->flags &= ~AV_FRAME_FLAG_INTERLACED;
 +
-+    if (ctx->prev_in_frame && ctx->prev_in_frame->pts != AV_NOPTS_VALUE
-+       && input_frame->pts != AV_NOPTS_VALUE) {
-+      first_pts = (ctx->prev_in_frame->pts + input_frame->pts) / 2;
-+      av_log(priv, AV_LOG_DEBUG, "calculated first pts %"PRId64"\n", first_pts);
-+    }
++    {
++        int64_t prev_pts = ctx->prev_in_frame ?
++            (ctx->prev_in_frame->pts != AV_NOPTS_VALUE ? ctx->prev_in_frame->pts : ctx->prev_in_frame->best_effort_timestamp) :
++            AV_NOPTS_VALUE;
++        int64_t cur_pts = input_frame->pts != AV_NOPTS_VALUE ? input_frame->pts : input_frame->best_effort_timestamp;
 +
-+    output_frame_1->pts = first_pts;
++        if (prev_pts != AV_NOPTS_VALUE && cur_pts != AV_NOPTS_VALUE) {
++            first_pts = (prev_pts + cur_pts) / 2;
++            av_log(priv, AV_LOG_DEBUG, "calculated first pts %"PRId64"\n", first_pts);
++        }
++
++        output_frame_1->pts = first_pts;
++        output_frame_1->best_effort_timestamp = first_pts;
++        output_frame_2->pts = cur_pts;
++        output_frame_2->best_effort_timestamp = cur_pts;
++    }
 +
 +    err = ff_filter_frame(outlink, output_frame_1);
 +    if (err < 0) {

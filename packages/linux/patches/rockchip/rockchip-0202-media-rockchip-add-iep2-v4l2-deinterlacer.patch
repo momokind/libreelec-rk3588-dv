@@ -78,7 +78,7 @@ new file mode 100644
 index 000000000000..111111111111
 --- /dev/null
 +++ b/drivers/media/platform/rockchip/iep2/rockchip-iep2-regs.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,211 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Rockchip IEP v2 hardware deinterlacer register definitions
@@ -188,6 +188,10 @@ index 000000000000..111111111111
 +#define     IEP2_REG_OSD_LINE_NUM(x)		(((x) & 0x1ff) << 16)
 +#define     IEP2_REG_OSD_PEC_THR(x)		((x) & 0x7ff)
 +#define IEP2_REG_OSD_AREA_CONF(i)		(0x0100 + ((i) * 4))
++#define     IEP2_REG_OSD_Y_END(x)		(((x) & 0x1ff) << 23)
++#define     IEP2_REG_OSD_Y_STA(x)		(((x) & 0x1ff) << 14)
++#define     IEP2_REG_OSD_X_END(x)		(((x) & 0x7f) << 7)
++#define     IEP2_REG_OSD_X_STA(x)		((x) & 0x7f)
 +#define IEP2_REG_ME_CONFIG0			0x0120
 +#define     IEP2_REG_ME_THR_OFFSET(x)		(((x) & 0xff) << 16)
 +#define     IEP2_REG_MV_SIMILAR_NUM_THR0(x)	(((x) & 0xf) << 12)
@@ -198,6 +202,14 @@ index 000000000000..111111111111
 +#define     IEP2_REG_MV_RIGHT_LIMIT(x)		(((x) & 0x3f) << 8)
 +#define     IEP2_REG_MV_LEFT_LIMIT(x)		((x) & 0x3f)
 +#define IEP2_REG_MV_TRU_LIST(i)			(0x0128 + ((i) * 4))
++#define     IEP2_REG_MV_TRU_LIST3_7(x)		(((x) & 0x3f) << 26)
++#define     IEP2_REG_MV_TRU_LIST3_7_VLD		BIT(24)
++#define     IEP2_REG_MV_TRU_LIST2_6(x)		(((x) & 0x3f) << 18)
++#define     IEP2_REG_MV_TRU_LIST2_6_VLD		BIT(16)
++#define     IEP2_REG_MV_TRU_LIST1_5(x)		(((x) & 0x3f) << 10)
++#define     IEP2_REG_MV_TRU_LIST1_5_VLD		BIT(8)
++#define     IEP2_REG_MV_TRU_LIST0_4(x)		(((x) & 0x3f) << 2)
++#define     IEP2_REG_MV_TRU_LIST0_4_VLD		BIT(0)
 +#define IEP2_REG_EEDI_CONFIG0			0x0130
 +#define     IEP2_REG_EEDI_THR0(x)		((x) & 0x1f)
 +#define IEP2_REG_BLE_CONFIG0			0x0134
@@ -208,6 +220,31 @@ index 000000000000..111111111111
 +#define     IEP2_REG_COMB_T_THR(x)		(((x) & 0xff) << 8)
 +#define     IEP2_REG_COMB_OSD_VLD(i)		BIT(i)
 +#define IEP2_REG_DIL_MTN_TAB(i)			(0x0140 + ((i) * 4))
++#define IEP2_REG_RO_PD_TCNT			0x0400
++#define IEP2_REG_RO_PD_BCNT			0x0404
++#define IEP2_REG_RO_FF_CUR_TCNT			0x0408
++#define IEP2_REG_RO_FF_CUR_BCNT			0x040c
++#define IEP2_REG_RO_FF_NXT_TCNT			0x0410
++#define IEP2_REG_RO_FF_NXT_BCNT			0x0414
++#define IEP2_REG_RO_FF_BLE_TCNT			0x0418
++#define IEP2_REG_RO_FF_BLE_BCNT			0x041c
++#define IEP2_REG_RO_FF_COMB_NZ			0x0420
++#define IEP2_REG_RO_FF_COMB_F			0x0424
++#define IEP2_REG_RO_OSD_NUM			0x0428
++#define IEP2_REG_RO_COMB_CNT			0x042c
++#define     IEP2_REG_RO_OUT_OSD_COMB_CNT(x)	(((x) >> 16) & 0xffff)
++#define     IEP2_REG_RO_OUT_COMB_CNT(x)		((x) & 0xffff)
++#define IEP2_REG_RO_FF_GRADT_TCNT		0x0430
++#define IEP2_REG_RO_FF_GRADT_BCNT		0x0434
++#define IEP2_REG_RO_OSD_AREA_X(i)		(0x0440 + ((i) * 8))
++#define     IEP2_REG_RO_X_END(x)		(((x) >> 16) & 0x7ff)
++#define     IEP2_REG_RO_X_STA(x)		((x) & 0x7ff)
++#define IEP2_REG_RO_OSD_AREA_Y(i)		(0x0444 + ((i) * 8))
++#define     IEP2_REG_RO_Y_END(x)		(((x) >> 16) & 0x7ff)
++#define     IEP2_REG_RO_Y_STA(x)		((x) & 0x7ff)
++#define IEP2_REG_RO_MV_HIST_BIN(i)		(0x0480 + ((i) * 4))
++#define     IEP2_REG_RO_MV_HIST_ODD(x)		(((x) >> 16) & 0xffff)
++#define     IEP2_REG_RO_MV_HIST_EVEN(x)		((x) & 0xffff)
 +
 +/* Hardware format and mode values */
 +#define IEP2_FMT_YUV422				2
@@ -245,13 +282,20 @@ index 000000000000..111111111111
 +#define IEP2_MIN_HEIGHT				64
 +#define IEP2_MAX_HEIGHT				(IEP2_TILE_H_MAX * IEP2_TILE_HEIGHT)
 +
++#define IEP2_MVL				28
++#define IEP2_MVR				27
++#define IEP2_MV_HIST_SIZE			(IEP2_MVL + IEP2_MVR + 1)
++#define IEP2_OSD_HIST_SIZE			((IEP2_MVL + IEP2_MVR) * 4 + 1)
++#define IEP2_OSD_MAX_AREAS			8
++#define IEP2_FF_RATIO_SIZE			10
++
 +#endif /* __ROCKCHIP_IEP2_REGS_H__ */
 diff --git a/drivers/media/platform/rockchip/iep2/rockchip-iep2.c b/drivers/media/platform/rockchip/iep2/rockchip-iep2.c
 new file mode 100644
 index 000000000000..111111111111
 --- /dev/null
 +++ b/drivers/media/platform/rockchip/iep2/rockchip-iep2.c
-@@ -0,0 +1,1113 @@
+@@ -0,0 +1,1604 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Rockchip IEP v2 (Image Enhancement Processor v2) V4L2 M2M deinterlacer driver
@@ -298,15 +342,63 @@ index 000000000000..111111111111
 +
 +static bool invert_order;
 +module_param(invert_order, bool, 0644);
-+MODULE_PARM_DESC(invert_order, "Invert TFF/BFF field order");
++MODULE_PARM_DESC(invert_order, "Invert resolved TFF/BFF field order (default 0)");
 +
-+static bool enable_md_pre;
++static bool auto_field_order = true;
++module_param(auto_field_order, bool, 0644);
++MODULE_PARM_DESC(auto_field_order, "Enable IEP2 hardware FF_EN automatic TFF/BFF field-order detection (default 1)");
++
++static bool enable_md_pre = true;
 +module_param(enable_md_pre, bool, 0644);
-+MODULE_PARM_DESC(enable_md_pre, "Enable MD_PRE temporal feedback (default 0)");
++MODULE_PARM_DESC(enable_md_pre, "Enable MD_PRE temporal feedback (default 1, RK3588 MPP default)");
 +
 +static bool enable_eedi = true;
 +module_param(enable_eedi, bool, 0644);
 +MODULE_PARM_DESC(enable_eedi, "Enable EEDI edge-directed interpolation (default 1)");
++
++static bool enable_comb = true;
++module_param(enable_comb, bool, 0644);
++MODULE_PARM_DESC(enable_comb, "Enable comb artifact suppression (default 1)");
++
++static bool enable_memc = true;
++module_param(enable_memc, bool, 0644);
++MODULE_PARM_DESC(enable_memc, "Enable MEMC + BLE + GMV motion-compensated deinterlacing (default 1)");
++
++static bool enable_osd = true;
++module_param(enable_osd, bool, 0644);
++MODULE_PARM_DESC(enable_osd, "Enable OSD scrolling-subtitle detection and MV feedback (default 1)");
++
++static unsigned int md_theta = 1;
++module_param(md_theta, uint, 0644);
++MODULE_PARM_DESC(md_theta, "Motion detection theta 0..3 (default 1)");
++
++static unsigned int md_r = 6;
++module_param(md_r, uint, 0644);
++MODULE_PARM_DESC(md_r, "Motion detection radius/gain 0..15 (default 6)");
++
++static int md_lambda = -1;
++module_param(md_lambda, int, 0644);
++MODULE_PARM_DESC(md_lambda, "Motion detection lambda (-1=auto 4/8, 0..15 override)");
++
++static unsigned int eedi_thr0 = 12;
++module_param(eedi_thr0, uint, 0644);
++MODULE_PARM_DESC(eedi_thr0, "EEDI edge threshold 0..31 (default 12)");
++
++static unsigned int ble_backtoma_num = 1;
++module_param(ble_backtoma_num, uint, 0644);
++MODULE_PARM_DESC(ble_backtoma_num, "BLE back-to-MA threshold 0..7 (default 1)");
++
++static unsigned int comb_t_thr = 4;
++module_param(comb_t_thr, uint, 0644);
++MODULE_PARM_DESC(comb_t_thr, "Comb temporal threshold 0..255 (default 4)");
++
++static unsigned int comb_feature_thr = 16;
++module_param(comb_feature_thr, uint, 0644);
++MODULE_PARM_DESC(comb_feature_thr, "Comb feature threshold 0..63 (default 16)");
++
++static unsigned int osd_grad_thr = 60;
++module_param(osd_grad_thr, uint, 0644);
++MODULE_PARM_DESC(osd_grad_thr, "OSD H/V gradient threshold 0..255 (default 60)");
 +
 +static const u32 iep2_mtn_tab[16] = {
 +	0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -337,6 +429,42 @@ index 000000000000..111111111111
 +	struct delayed_work watchdog_work;
 +};
 +
++struct iep2_hw_output {
++	u32 mv_hist[IEP2_MV_HIST_SIZE];
++	u32 dect_pd_tcnt;
++	u32 dect_pd_bcnt;
++	u32 dect_ff_cur_tcnt;
++	u32 dect_ff_cur_bcnt;
++	u32 dect_ff_nxt_tcnt;
++	u32 dect_ff_nxt_bcnt;
++	u32 dect_ff_ble_tcnt;
++	u32 dect_ff_ble_bcnt;
++	u32 dect_osd_cnt;
++	u32 out_comb_cnt;
++	u32 out_osd_comb_cnt;
++	u32 ff_gradt_tcnt;
++	u32 ff_gradt_bcnt;
++	u32 x_sta[IEP2_OSD_MAX_AREAS];
++	u32 x_end[IEP2_OSD_MAX_AREAS];
++	u32 y_sta[IEP2_OSD_MAX_AREAS];
++	u32 y_end[IEP2_OSD_MAX_AREAS];
++};
++
++struct iep2_ff_info {
++	s32 tff_offset;
++	s32 bff_offset;
++	s32 tff_score;
++	s32 bff_score;
++	u32 detected_order;
++	bool has_detected;
++	bool logged_override;
++	u32 fo_ratio[IEP2_FF_RATIO_SIZE];
++	u32 fo_ratio_idx;
++	u32 fo_ratio_cnt;
++	u32 fo_ratio_sum;
++	u32 fo_ratio_avg;
++};
++
 +struct iep2_ctx {
 +	struct v4l2_fh fh;
 +	struct iep2_dev *dev;
@@ -352,12 +480,27 @@ index 000000000000..111111111111
 +	struct vb2_v4l2_buffer *cur_src;
 +	struct vb2_v4l2_buffer *cur_dst0;
 +	struct vb2_v4l2_buffer *cur_dst1;
++	u32 cur_dil_mode;
++	bool cur_has_window;
 +
 +	/* Per-context motion vector and motion detection scratch buffers */
 +	void *mv_vaddr;
 +	dma_addr_t mv_dma;
 +	void *md_vaddr;
 +	dma_addr_t md_dma;
++
++	/* Per-frame hardware feedback state (GMV, OSD scrolling text, auto field order) */
++	struct iep2_hw_output hw_out;
++	struct iep2_ff_info ff;
++	u32 osd_hist[IEP2_OSD_HIST_SIZE];
++	u32 osd_area_num;
++	u32 osd_x_sta[IEP2_OSD_MAX_AREAS];
++	u32 osd_x_end[IEP2_OSD_MAX_AREAS];
++	u32 osd_y_sta[IEP2_OSD_MAX_AREAS];
++	u32 osd_y_end[IEP2_OSD_MAX_AREAS];
++	u8 comb_osd_vld[IEP2_OSD_MAX_AREAS];
++	s8 mv_tru_list[8];
++	u8 mv_tru_vld[8];
 +
 +	u32 out_seq;
 +	bool aborting;
@@ -542,6 +685,339 @@ index 000000000000..111111111111
 +	ctx->aborting = true;
 +}
 +
++static void iep2_reset_feedback(struct iep2_ctx *ctx)
++{
++	memset(&ctx->hw_out, 0, sizeof(ctx->hw_out));
++	memset(&ctx->ff, 0, sizeof(ctx->ff));
++	ctx->osd_area_num = 0;
++	memset(ctx->osd_x_sta, 0, sizeof(ctx->osd_x_sta));
++	memset(ctx->osd_x_end, 0, sizeof(ctx->osd_x_end));
++	memset(ctx->osd_y_sta, 0, sizeof(ctx->osd_y_sta));
++	memset(ctx->osd_y_end, 0, sizeof(ctx->osd_y_end));
++	memset(ctx->comb_osd_vld, 1, sizeof(ctx->comb_osd_vld));
++	memset(ctx->mv_tru_list, 0, sizeof(ctx->mv_tru_list));
++	memset(ctx->mv_tru_vld, 0, sizeof(ctx->mv_tru_vld));
++	ctx->mv_tru_vld[0] = 1;
++
++	if (ctx->src_fmt.field == V4L2_FIELD_INTERLACED_BT) {
++		ctx->ff.tff_offset = 0;
++		ctx->ff.bff_offset = 3;
++	} else {
++		ctx->ff.tff_offset = 3;
++		ctx->ff.bff_offset = 0;
++	}
++}
++
++static void iep2_read_hw_stats(struct iep2_dev *dev, struct iep2_ctx *ctx)
++{
++	struct iep2_hw_output *out = &ctx->hw_out;
++	u32 i, reg, cnt;
++
++	out->dect_pd_tcnt = iep2_read(dev, IEP2_REG_RO_PD_TCNT);
++	out->dect_pd_bcnt = iep2_read(dev, IEP2_REG_RO_PD_BCNT);
++	out->dect_ff_cur_tcnt = iep2_read(dev, IEP2_REG_RO_FF_CUR_TCNT);
++	out->dect_ff_cur_bcnt = iep2_read(dev, IEP2_REG_RO_FF_CUR_BCNT);
++	out->dect_ff_nxt_tcnt = iep2_read(dev, IEP2_REG_RO_FF_NXT_TCNT);
++	out->dect_ff_nxt_bcnt = iep2_read(dev, IEP2_REG_RO_FF_NXT_BCNT);
++	out->dect_ff_ble_tcnt = iep2_read(dev, IEP2_REG_RO_FF_BLE_TCNT);
++	out->dect_ff_ble_bcnt = iep2_read(dev, IEP2_REG_RO_FF_BLE_BCNT);
++	out->ff_gradt_tcnt = iep2_read(dev, IEP2_REG_RO_FF_GRADT_TCNT);
++	out->ff_gradt_bcnt = iep2_read(dev, IEP2_REG_RO_FF_GRADT_BCNT);
++
++	reg = iep2_read(dev, IEP2_REG_RO_COMB_CNT);
++	out->out_comb_cnt = IEP2_REG_RO_OUT_COMB_CNT(reg);
++	out->out_osd_comb_cnt = IEP2_REG_RO_OUT_OSD_COMB_CNT(reg);
++
++	cnt = min_t(u32, iep2_read(dev, IEP2_REG_RO_OSD_NUM), IEP2_OSD_MAX_AREAS);
++	out->dect_osd_cnt = cnt;
++	for (i = 0; i < cnt; i++) {
++		reg = iep2_read(dev, IEP2_REG_RO_OSD_AREA_X(i));
++		out->x_sta[i] = IEP2_REG_RO_X_STA(reg) / IEP2_TILE_WIDTH;
++		out->x_end[i] = IEP2_REG_RO_X_END(reg) / IEP2_TILE_WIDTH;
++
++		reg = iep2_read(dev, IEP2_REG_RO_OSD_AREA_Y(i));
++		out->y_sta[i] = IEP2_REG_RO_Y_STA(reg) / IEP2_TILE_HEIGHT;
++		out->y_end[i] = IEP2_REG_RO_Y_END(reg) / IEP2_TILE_HEIGHT;
++	}
++
++	for (i = 0; i < IEP2_MV_HIST_SIZE; i += 2) {
++		reg = iep2_read(dev, IEP2_REG_RO_MV_HIST_BIN(i / 2));
++		out->mv_hist[i] = IEP2_REG_RO_MV_HIST_EVEN(reg);
++		out->mv_hist[i + 1] = IEP2_REG_RO_MV_HIST_ODD(reg);
++	}
++}
++
++static bool iep2_osd_check(struct iep2_ctx *ctx, u32 tile_cols,
++			   u32 sx, u32 ex, u32 sy, u32 ey, int *mvx)
++{
++	const s8 *mv = ctx->mv_vaddr;
++	u32 *hist = ctx->osd_hist;
++	u32 total = (ey - sy + 1) * (ex - sx + 1);
++	u32 non_zero, domin, best_idx = 0, best_val = 0;
++	u32 i, j;
++
++	if (!mv || sx > ex || sy > ey)
++		return false;
++
++	memset(hist, 0, sizeof(ctx->osd_hist));
++
++	for (i = sy; i <= ey; i++) {
++		u32 row_off = i * tile_cols;
++
++		for (j = sx; j <= ex; j++) {
++			int idx;
++
++			if (row_off + j >= IEP2_MV_BUF_SIZE)
++				continue;
++			idx = (int)mv[row_off + j] + IEP2_MVL * 4;
++			if (idx >= 0 && idx < IEP2_OSD_HIST_SIZE)
++				hist[idx]++;
++		}
++	}
++
++	non_zero = total - hist[IEP2_MVL * 4];
++	if (non_zero == 0)
++		return false;
++
++	for (i = 0; i < IEP2_OSD_HIST_SIZE; i++) {
++		if (hist[i] > best_val) {
++			best_val = hist[i];
++			best_idx = i;
++		}
++	}
++
++	domin = hist[best_idx];
++	if (best_idx + 1 < IEP2_OSD_HIST_SIZE)
++		domin += hist[best_idx + 1];
++	if (best_idx > 0)
++		domin += hist[best_idx - 1];
++
++	if (domin * 4 < non_zero * 3)
++		return false;
++
++	*mvx = (int)best_idx - IEP2_MVL * 4;
++	return true;
++}
++
++static void iep2_update_osd(struct iep2_ctx *ctx, u32 tile_cols, u32 tile_rows,
++			    int subt_mv[IEP2_OSD_MAX_AREAS], u32 *subt_cnt)
++{
++	struct iep2_hw_output *out = &ctx->hw_out;
++	u32 sx[IEP2_OSD_MAX_AREAS], ex[IEP2_OSD_MAX_AREAS];
++	u32 sy[IEP2_OSD_MAX_AREAS], ey[IEP2_OSD_MAX_AREAS];
++	u32 cnt = min_t(u32, out->dect_osd_cnt, IEP2_OSD_MAX_AREAS);
++	u32 i, j, idx = 0, osd_tile_cnt = 0;
++
++	*subt_cnt = 0;
++	if (!enable_osd || !enable_memc || cnt == 0 || tile_cols == 0 || tile_rows == 0) {
++		ctx->osd_area_num = 0;
++		memset(ctx->comb_osd_vld, 1, sizeof(ctx->comb_osd_vld));
++		return;
++	}
++
++	for (i = 0; i < cnt; i++) {
++		sx[i] = min_t(u32, out->x_sta[i], tile_cols - 1);
++		ex[i] = min_t(u32, out->x_end[i], tile_cols - 1);
++		sy[i] = min_t(u32, out->y_sta[i], tile_rows - 1);
++		ey[i] = min_t(u32, out->y_end[i], tile_rows - 1);
++	}
++
++	/* Hardware does not support overlapping OSD bands */
++	for (i = 0; i < cnt; i++) {
++		for (j = i + 1; j < cnt; j++) {
++			if (sy[j] == ey[i]) {
++				if (ex[i] - sx[i] > ex[j] - sx[j]) {
++					if (sy[j] < ey[j])
++						sy[j]++;
++				} else {
++					if (ey[i] > sy[i])
++						ey[i]--;
++				}
++			} else {
++				break;
++			}
++		}
++	}
++
++	for (i = 0; i < cnt; i++) {
++		int mvx = 0;
++
++		if (!iep2_osd_check(ctx, tile_cols, sx[i], ex[i], sy[i], ey[i], &mvx))
++			continue;
++
++		ctx->osd_x_sta[idx] = sx[i];
++		ctx->osd_x_end[idx] = ex[i];
++		ctx->osd_y_sta[idx] = sy[i];
++		ctx->osd_y_end[idx] = ey[i];
++		osd_tile_cnt += (ex[i] - sx[i] + 1) * (ey[i] - sy[i] + 1);
++		subt_mv[idx] = mvx;
++		idx++;
++	}
++
++	ctx->osd_area_num = idx;
++	*subt_cnt = idx;
++
++	if (osd_tile_cnt * 2 > out->out_osd_comb_cnt * 3)
++		memset(ctx->comb_osd_vld, 0, sizeof(ctx->comb_osd_vld));
++	else
++		memset(ctx->comb_osd_vld, 1, sizeof(ctx->comb_osd_vld));
++}
++
++static bool iep2_is_subt_mv(int mv, const int subt_mv[IEP2_OSD_MAX_AREAS],
++			    u32 subt_cnt)
++{
++	u32 i;
++
++	for (i = 0; i < subt_cnt; i++) {
++		if (abs(subt_mv[i] - mv * 4) < 3)
++			return true;
++	}
++	return false;
++}
++
++static void iep2_update_gmv(struct iep2_ctx *ctx, u32 tile_cols, u32 tile_rows,
++			    const int subt_mv[IEP2_OSD_MAX_AREAS], u32 subt_cnt)
++{
++	u32 *bin = ctx->hw_out.mv_hist;
++	u32 thr = 6 * ((tile_rows * tile_cols) >> 7);
++	u32 i, j;
++
++	memset(ctx->mv_tru_list, 0, sizeof(ctx->mv_tru_list));
++	memset(ctx->mv_tru_vld, 0, sizeof(ctx->mv_tru_vld));
++
++	if (!enable_memc) {
++		ctx->mv_tru_vld[0] = 1;
++		return;
++	}
++
++	bin[IEP2_MVL] = 0; /* disable 0 MV */
++
++	for (i = 0; i < 8; i++) {
++		u32 best_idx = 0, best_val = 0;
++		s8 x;
++
++		for (j = 0; j < IEP2_MV_HIST_SIZE; j++) {
++			if (bin[j] > best_val) {
++				best_val = bin[j];
++				best_idx = j;
++			}
++		}
++
++		if (best_val == 0) {
++			if (i == 0) {
++				ctx->mv_tru_list[0] = 0;
++				ctx->mv_tru_vld[0] = 1;
++			}
++			break;
++		}
++
++		bin[best_idx] = 0;
++		x = (s8)((int)best_idx - IEP2_MVL);
++
++		if (best_val > thr || iep2_is_subt_mv(x, subt_mv, subt_cnt)) {
++			ctx->mv_tru_list[i] = x;
++			ctx->mv_tru_vld[i] = 1;
++		} else {
++			if (i == 0) {
++				ctx->mv_tru_list[0] = 0;
++				ctx->mv_tru_vld[0] = 1;
++			}
++			break;
++		}
++	}
++}
++
++static void iep2_check_ffo(struct iep2_ctx *ctx)
++{
++	struct iep2_hw_output *out = &ctx->hw_out;
++	struct iep2_ff_info *ff = &ctx->ff;
++	u32 tdiff = out->ff_gradt_tcnt + 1;
++	u32 bdiff = out->ff_gradt_bcnt + 1;
++	u32 ff00t = (out->dect_ff_cur_tcnt << 5) / tdiff;
++	u32 ff00b = (out->dect_ff_cur_bcnt << 5) / bdiff;
++	u32 ff11t = (out->dect_ff_nxt_tcnt << 5) / tdiff;
++	u32 ff11b = (out->dect_ff_nxt_bcnt << 5) / bdiff;
++	u32 ff0t1b = (out->dect_ff_ble_tcnt << 5) / bdiff;
++	u32 ff0b1t = (out->dect_ff_ble_bcnt << 5) / bdiff;
++	u32 ff00 = min(ff00t, ff00b);
++	u32 ff11 = min(ff11t, ff11b);
++	u32 ffx = min(ff0t1b, ff0b1t);
++	u32 ffi = max(ff00, ff11);
++	u32 thr, field_diff_ratio;
++	s32 tff_score, bff_score;
++
++	if (!auto_field_order || !ctx->cur_has_window)
++		return;
++
++	if (ff00t > 120 || ff00b > 120)
++		return;
++	if (ffi <= 3 && ffx <= 3)
++		return;
++	if (out->dect_pd_tcnt <= 3 && out->dect_pd_bcnt <= 3)
++		return;
++
++	thr = ffx / 10;
++	if (thr == 0)
++		thr = 1;
++
++	field_diff_ratio = (u32)(abs((int)ff0t1b - (int)ff0b1t)) / thr * 10;
++	ff->fo_ratio_sum = ff->fo_ratio_sum + field_diff_ratio -
++			   ff->fo_ratio[ff->fo_ratio_idx];
++	ff->fo_ratio[ff->fo_ratio_idx] = field_diff_ratio;
++	ff->fo_ratio_idx = (ff->fo_ratio_idx + 1) % IEP2_FF_RATIO_SIZE;
++	if (ff->fo_ratio_cnt < IEP2_FF_RATIO_SIZE)
++		ff->fo_ratio_cnt++;
++	ff->fo_ratio_avg = ff->fo_ratio_sum / ff->fo_ratio_cnt;
++
++	if (field_diff_ratio > 10) {
++		if (ff0t1b > ff0b1t) {
++			ff->tff_score = clamp_t(s32, ff->tff_score + 1, 0, 10);
++			ff->bff_score = clamp_t(s32, ff->bff_score - 1, 0, 10);
++		} else {
++			ff->tff_score = clamp_t(s32, ff->tff_score - 1, 0, 10);
++			ff->bff_score = clamp_t(s32, ff->bff_score + 1, 0, 10);
++		}
++	}
++
++	tff_score = ff->tff_score + ff->tff_offset;
++	bff_score = ff->bff_score + ff->bff_offset;
++
++	if (abs(tff_score - bff_score) > 5) {
++		u32 new_order = (tff_score > bff_score) ?
++				IEP2_DIL_ORDER_TFF : IEP2_DIL_ORDER_BFF;
++		u32 hint_order = (ctx->src_fmt.field == V4L2_FIELD_INTERLACED_BT) ?
++				 IEP2_DIL_ORDER_BFF : IEP2_DIL_ORDER_TFF;
++
++		ff->detected_order = new_order;
++		ff->has_detected = true;
++		if (new_order != hint_order && !ff->logged_override) {
++			ff->logged_override = true;
++			dev_info(ctx->dev->dev,
++				 "auto field-order corrected %s -> %s (tff=%d bff=%d)\n",
++				 hint_order == IEP2_DIL_ORDER_BFF ? "BFF" : "TFF",
++				 new_order == IEP2_DIL_ORDER_BFF ? "BFF" : "TFF",
++				 tff_score, bff_score);
++		}
++	}
++}
++
++static void iep2_process_feedback(struct iep2_ctx *ctx)
++{
++	u32 tile_cols = min_t(u32, DIV_ROUND_UP(ctx->src_fmt.width, IEP2_TILE_WIDTH),
++			      IEP2_TILE_W_MAX);
++	u32 tile_rows = min_t(u32, DIV_ROUND_UP(ctx->src_fmt.height, IEP2_TILE_HEIGHT),
++			      IEP2_TILE_H_MAX);
++	int subt_mv[IEP2_OSD_MAX_AREAS];
++	u32 subt_cnt = 0;
++
++	if (ctx->cur_dil_mode != IEP2_DIL_MODE_I5O2)
++		return;
++
++	iep2_update_osd(ctx, tile_cols, tile_rows, subt_mv, &subt_cnt);
++	iep2_update_gmv(ctx, tile_cols, tile_rows, subt_mv, subt_cnt);
++	iep2_check_ffo(ctx);
++}
++
 +static void iep2_device_run(void *priv)
 +{
 +	struct iep2_ctx *ctx = priv;
@@ -552,7 +1028,11 @@ index 000000000000..111111111111
 +	dma_addr_t cur_y, nxt_y, pre_y;
 +	dma_addr_t top_y, bot_y;
 +	u32 width, height, src_stride, dst_stride, src_y_size, dst_y_size;
-+	u32 field_order, dil_mode, reg;
++	u32 base_order, field_order, dil_mode, eff_lambda, reg;
++	u32 osd_num, comb_mask;
++	bool has_window = false;
++	bool use_memc = enable_memc;
++	bool use_osd = enable_memc && enable_osd;
 +	unsigned long flags;
 +	int i;
 +
@@ -584,6 +1064,7 @@ index 000000000000..111111111111
 +		src_pre = ctx->prev2;
 +		src_cur = ctx->prev;
 +		dil_mode = IEP2_DIL_MODE_I5O2;
++		has_window = true;
 +	} else if (ctx->prev) {
 +		src_pre = ctx->prev;
 +		src_cur = ctx->prev;
@@ -608,13 +1089,17 @@ index 000000000000..111111111111
 +	nxt_y = vb2_dma_contig_plane_dma_addr(&src_nxt->vb2_buf, 0);
 +	pre_y = vb2_dma_contig_plane_dma_addr(&src_pre->vb2_buf, 0);
 +
-+	if ((ctx->src_fmt.field == V4L2_FIELD_INTERLACED_BT) ^ invert_order) {
-+		field_order = IEP2_DIL_ORDER_BFF;
++	base_order = (ctx->src_fmt.field == V4L2_FIELD_INTERLACED_BT) ?
++		     IEP2_DIL_ORDER_BFF : IEP2_DIL_ORDER_TFF;
++	if (auto_field_order && ctx->ff.has_detected)
++		base_order = ctx->ff.detected_order;
++	field_order = base_order ^ (invert_order ? 1 : 0);
++
++	if (field_order == IEP2_DIL_ORDER_BFF) {
 +		/* Chronological order: bottom field first (dst0), top field second (dst1) */
 +		dst_bot = dst0;
 +		dst_top = dst1;
 +	} else {
-+		field_order = IEP2_DIL_ORDER_TFF;
 +		/* Chronological order: top field first (dst0), bottom field second (dst1) */
 +		dst_top = dst0;
 +		dst_bot = dst1;
@@ -626,16 +1111,24 @@ index 000000000000..111111111111
 +	vb2_set_plane_payload(&dst0->vb2_buf, 0, ctx->dst_fmt.sizeimage);
 +	vb2_set_plane_payload(&dst1->vb2_buf, 0, ctx->dst_fmt.sizeimage);
 +
++	if (md_lambda >= 0)
++		eff_lambda = clamp_t(int, md_lambda, 0, 15);
++	else
++		eff_lambda = enable_md_pre ? 4 : 8;
++
 +	spin_lock_irqsave(&dev->irqlock, flags);
 +	ctx->cur_src = src_nxt;
 +	ctx->cur_dst0 = dst0;
 +	ctx->cur_dst1 = dst1;
++	ctx->cur_dil_mode = dil_mode;
++	ctx->cur_has_window = has_window;
 +
-+	/* Format & work mode */
++	/* Format & work mode (DEBUG_DATA_EN enables RO stats/histograms) */
 +	reg = IEP2_REG_SRC_FMT(IEP2_FMT_YUV420) |
 +	      IEP2_REG_SRC_YUV_SWAP(iep2_yuv_swap_from_fourcc(ctx->src_fmt.pixelformat)) |
 +	      IEP2_REG_DST_FMT(IEP2_FMT_YUV420) |
-+	      IEP2_REG_DST_YUV_SWAP(iep2_yuv_swap_from_fourcc(ctx->dst_fmt.pixelformat));
++	      IEP2_REG_DST_YUV_SWAP(iep2_yuv_swap_from_fourcc(ctx->dst_fmt.pixelformat)) |
++	      IEP2_REG_DEBUG_DATA_EN;
 +	iep2_write(dev, IEP2_REG_IEP_CONFIG0, reg);
 +	iep2_write(dev, IEP2_REG_WORK_MODE, IEP2_REG_IEP2_MODE);
 +
@@ -650,15 +1143,17 @@ index 000000000000..111111111111
 +		   IEP2_REG_DST_VIR_STRIDE(dst_stride / 4));
 +
 +	/*
-+	 * Deinterlace engine configuration:
-+	 * Use 5-field Motion-Adaptive + EEDI (edge-directed interpolation) +
-+	 * comb suppression. Leave MEMC/BLE disabled because 16x4 block MEMC
-+	 * without per-frame OSD/GMV feedback creates mosaic artifacts on
-+	 * scrolling text and sharp edges.
++	 * Full Rockchip MPP deinterlace pipeline:
++	 * 5-field Motion-Adaptive + MEMC/BLE + GMV + OSD scrolling-text
++	 * tracking + EEDI + Comb + hardware FF/PD field-order detection.
 +	 */
-+	reg = IEP2_REG_DIL_COMB_EN |
++	reg = (enable_comb ? IEP2_REG_DIL_COMB_EN : 0) |
 +	      (enable_eedi ? IEP2_REG_DIL_EEDI_EN : 0) |
-+	      (enable_md_pre ? IEP2_REG_DIL_MD_PRE_EN : 0) |
++	      (eff_lambda < 8 ? IEP2_REG_DIL_MD_PRE_EN : 0) |
++	      (use_memc ? (IEP2_REG_DIL_MEMC_EN | IEP2_REG_DIL_BLE_EN |
++			   IEP2_REG_DIL_MV_HIST_EN) : 0) |
++	      (use_osd ? IEP2_REG_DIL_OSD_EN : 0) |
++	      (auto_field_order ? (IEP2_REG_DIL_FF_EN | IEP2_REG_DIL_PD_EN) : 0) |
 +	      IEP2_REG_DIL_FIELD_ORDER(field_order) |
 +	      IEP2_REG_DIL_OUT_MODE(IEP2_OUT_MODE_LINE) |
 +	      IEP2_REG_DIL_MODE(dil_mode);
@@ -693,17 +1188,18 @@ index 000000000000..111111111111
 +	iep2_write(dev, IEP2_REG_DST_ADDR_BOTY, (u32)bot_y);
 +	iep2_write(dev, IEP2_REG_DST_ADDR_BOTC, (u32)(bot_y + dst_y_size));
 +
-+	/* Motion detection & estimation defaults from Rockchip MPP iep2.c */
++	/* Motion detection & estimation parameters */
 +	iep2_write(dev, IEP2_REG_MD_CONFIG0,
-+		   IEP2_REG_MD_THETA(1) |
-+		   IEP2_REG_MD_R(6) |
-+		   IEP2_REG_MD_LAMBDA(enable_md_pre ? 4 : 8));
++		   IEP2_REG_MD_THETA(md_theta) |
++		   IEP2_REG_MD_R(md_r) |
++		   IEP2_REG_MD_LAMBDA(eff_lambda));
 +
++	osd_num = use_osd ? min_t(u32, ctx->osd_area_num, IEP2_OSD_MAX_AREAS) : 0;
 +	iep2_write(dev, IEP2_REG_DECT_CONFIG0,
 +		   IEP2_REG_DECT_RESI_THR(30) |
-+		   IEP2_REG_OSD_AREA_NUM(0) |
-+		   IEP2_REG_OSD_GRADH_THR(60) |
-+		   IEP2_REG_OSD_GRADV_THR(60));
++		   IEP2_REG_OSD_AREA_NUM(osd_num) |
++		   IEP2_REG_OSD_GRADH_THR(osd_grad_thr) |
++		   IEP2_REG_OSD_GRADV_THR(osd_grad_thr));
 +
 +	iep2_write(dev, IEP2_REG_OSD_LIMIT_CONFIG, 0);
 +	iep2_write(dev, IEP2_REG_OSD_LIMIT_AREA(0), 0);
@@ -712,8 +1208,17 @@ index 000000000000..111111111111
 +		   IEP2_REG_OSD_PEC_THR((width * 26) >> 7) |
 +		   IEP2_REG_OSD_LINE_NUM(2));
 +
-+	for (i = 0; i < 8; i++)
-+		iep2_write(dev, IEP2_REG_OSD_AREA_CONF(i), 0);
++	for (i = 0; i < IEP2_OSD_MAX_AREAS; i++) {
++		if (i < osd_num) {
++			reg = IEP2_REG_OSD_X_STA(ctx->osd_x_sta[i]) |
++			      IEP2_REG_OSD_X_END(ctx->osd_x_end[i]) |
++			      IEP2_REG_OSD_Y_STA(ctx->osd_y_sta[i]) |
++			      IEP2_REG_OSD_Y_END(ctx->osd_y_end[i]);
++			iep2_write(dev, IEP2_REG_OSD_AREA_CONF(i), reg);
++		} else {
++			iep2_write(dev, IEP2_REG_OSD_AREA_CONF(i), 0);
++		}
++	}
 +
 +	iep2_write(dev, IEP2_REG_ME_CONFIG0,
 +		   IEP2_REG_ME_PENA(5) |
@@ -726,17 +1231,42 @@ index 000000000000..111111111111
 +		   IEP2_REG_MV_LEFT_LIMIT((~28U) + 1) |
 +		   IEP2_REG_MV_RIGHT_LIMIT(27));
 +
-+	iep2_write(dev, IEP2_REG_MV_TRU_LIST(0), 0);
-+	iep2_write(dev, IEP2_REG_MV_TRU_LIST(1), 0);
++	for (i = 0; i < 8; i += 4) {
++		reg = 0;
++		if (use_memc) {
++			if (ctx->mv_tru_vld[i])
++				reg |= IEP2_REG_MV_TRU_LIST0_4(ctx->mv_tru_list[i]) |
++				       IEP2_REG_MV_TRU_LIST0_4_VLD;
++			if (ctx->mv_tru_vld[i + 1])
++				reg |= IEP2_REG_MV_TRU_LIST1_5(ctx->mv_tru_list[i + 1]) |
++				       IEP2_REG_MV_TRU_LIST1_5_VLD;
++			if (ctx->mv_tru_vld[i + 2])
++				reg |= IEP2_REG_MV_TRU_LIST2_6(ctx->mv_tru_list[i + 2]) |
++				       IEP2_REG_MV_TRU_LIST2_6_VLD;
++			if (ctx->mv_tru_vld[i + 3])
++				reg |= IEP2_REG_MV_TRU_LIST3_7(ctx->mv_tru_list[i + 3]) |
++				       IEP2_REG_MV_TRU_LIST3_7_VLD;
++		}
++		iep2_write(dev, IEP2_REG_MV_TRU_LIST(i / 4), reg);
++	}
 +
-+	iep2_write(dev, IEP2_REG_EEDI_CONFIG0, IEP2_REG_EEDI_THR0(12));
-+	iep2_write(dev, IEP2_REG_BLE_CONFIG0, IEP2_REG_BLE_BACKTOMA_NUM(1));
++	iep2_write(dev, IEP2_REG_EEDI_CONFIG0, IEP2_REG_EEDI_THR0(eedi_thr0));
++	iep2_write(dev, IEP2_REG_BLE_CONFIG0,
++		   IEP2_REG_BLE_BACKTOMA_NUM(ble_backtoma_num));
 +
++	comb_mask = 0;
++	if (use_osd) {
++		for (i = 0; i < IEP2_OSD_MAX_AREAS; i++)
++			if (ctx->comb_osd_vld[i])
++				comb_mask |= IEP2_REG_COMB_OSD_VLD(i);
++	} else {
++		comb_mask = 0xff;
++	}
 +	iep2_write(dev, IEP2_REG_COMB_CONFIG0,
-+		   IEP2_REG_COMB_T_THR(4) |
-+		   IEP2_REG_COMB_FEATRUE_THR(16) |
++		   IEP2_REG_COMB_T_THR(comb_t_thr) |
++		   IEP2_REG_COMB_FEATRUE_THR(comb_feature_thr) |
 +		   IEP2_REG_COMB_CNT_THR(0) |
-+		   0xff);
++		   comb_mask);
 +
 +	for (i = 0; i < ARRAY_SIZE(iep2_mtn_tab); i++)
 +		iep2_write(dev, IEP2_REG_DIL_MTN_TAB(i), iep2_mtn_tab[i]);
@@ -801,10 +1331,14 @@ index 000000000000..111111111111
 +		iep2_hw_reset(dev);
 +		state = VB2_BUF_STATE_ERROR;
 +	} else {
++		iep2_read_hw_stats(dev, ctx);
 +		state = VB2_BUF_STATE_DONE;
 +	}
 +
 +	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	if (state == VB2_BUF_STATE_DONE)
++		iep2_process_feedback(ctx);
 +
 +	iep2_finish_job(dev, ctx, state);
 +
@@ -998,6 +1532,7 @@ index 000000000000..111111111111
 +			memset(ctx->mv_vaddr, 0, IEP2_MV_BUF_SIZE);
 +		if (ctx->md_vaddr)
 +			memset(ctx->md_vaddr, 0, IEP2_MD_BUF_SIZE);
++		iep2_reset_feedback(ctx);
 +		ctx->aborting = false;
 +		ctx->out_seq = 0;
 +	}
